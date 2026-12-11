@@ -1,23 +1,35 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import axios from 'axios';
 import { downloadCsvText, runTemporalSplitEvaluation, type TemporalSplitResult } from '../api/endpoints';
-import { CRIME_TYPES, PPALMA_MUNICIPALITIES } from '../types';
+import { CRIME_TYPES, PPALMA_MUNICIPALITIES, type IncidentFilters } from '../types';
+import { ScopeSummary } from './ui/ScopeSummary';
 
-export function TemporalSplitEvaluation() {
+export function TemporalSplitEvaluation({ filters }: { filters: IncidentFilters }) {
   const [cutoffDate, setCutoffDate] = useState('');
-  const [municipality, setMunicipality] = useState('');
-  const [crimeType, setCrimeType] = useState('');
+  const [municipalityOverride, setMunicipality] = useState<string | null>(null);
+  const [crimeTypeOverride, setCrimeType] = useState<string | null>(null);
   const [epsKm, setEpsKm] = useState('1.0');
   const [minSamples, setMinSamples] = useState('4');
   const [cellKm, setCellKm] = useState('1.0');
-  const [result, setResult] = useState<TemporalSplitResult | null>(null);
+  const [savedResult, setSavedResult] = useState<{ selection: string; result: TemporalSplitResult }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
-  async function run() {
+  const municipality = municipalityOverride ?? filters.municipality ?? '';
+  const crimeType = crimeTypeOverride ?? filters.crime_type ?? '';
+  const selection = JSON.stringify([cutoffDate, municipality, crimeType, epsKm, minSamples, cellKm]);
+  const result = savedResult?.selection === selection ? savedResult.result : null;
+
+  async function run(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (busy) return;
+    if (Number(epsKm) <= 0 || Number(cellKm) <= 0) {
+      setError('Enter a neighborhood radius and grid cell size greater than zero.');
+      return;
+    }
     setBusy(true);
     setError('');
-    setResult(null);
+    setSavedResult(undefined);
     try {
       const data = await runTemporalSplitEvaluation({
         cutoff_date: cutoffDate,
@@ -27,7 +39,7 @@ export function TemporalSplitEvaluation() {
         min_samples: Number(minSamples),
         cell_km: Number(cellKm),
       });
-      setResult(data);
+      setSavedResult({ selection, result: data });
     } catch (err) {
       let message = 'Could not run the temporal split. Check the cutoff date and filters.';
       if (axios.isAxiosError(err) && typeof err.response?.data?.detail === 'string') {
@@ -40,55 +52,72 @@ export function TemporalSplitEvaluation() {
   }
 
   return (
-    <section className="bg-white rounded-lg shadow border border-slate-200 p-4 space-y-3">
-      <h2 className="font-semibold text-slate-900">Temporal split evaluation (real-data alternative)</h2>
-      <p className="text-sm text-slate-600">
-        Detects hotspots using only incidents before the cutoff date, then checks whether incidents
-        actually occurred in the same grid cells on or after it. The test-window incidents are the
-        reference label — an independent, non-circular check built entirely from incident data already
-        covered by the PNP data request, with no separate hotspot-validation dataset required.
+    <div className="space-y-3 border-t border-divider p-3 sm:p-4">
+      <p className="text-sm text-muted-ink">
+        Compare earlier hotspots with incidents reported on or after the cutoff. The check uses all available years
+        around that date, with municipality and crime type as its filters.
       </p>
-      <label className="block text-sm">Cutoff date (training window ends before this date)
-        <input type="date" value={cutoffDate} onChange={e => setCutoffDate(e.target.value)}
-          className="block w-full border rounded p-2" />
-      </label>
-      <div className="grid grid-cols-2 gap-3">
-        <label className="block text-sm">Municipality
-          <select value={municipality} onChange={e => setMunicipality(e.target.value)} className="block w-full border rounded p-2">
-            <option value="">All municipalities</option>
-            {PPALMA_MUNICIPALITIES.map(m => <option key={m} value={m}>{m}</option>)}
-          </select>
-        </label>
-        <label className="block text-sm">Crime type
-          <select value={crimeType} onChange={e => setCrimeType(e.target.value)} className="block w-full border rounded p-2">
-            <option value="">All crime types</option>
-            {CRIME_TYPES.map(c => <option key={c} value={c}>{c}</option>)}
-          </select>
-        </label>
-      </div>
-      <div className="grid grid-cols-3 gap-3">
-        <label className="block text-sm">Eps (km)
-          <input type="number" step="0.1" min="0.1" value={epsKm} onChange={e => setEpsKm(e.target.value)}
-            className="block w-full border rounded p-2" />
-        </label>
-        <label className="block text-sm">Min samples
-          <input type="number" step="1" min="2" value={minSamples} onChange={e => setMinSamples(e.target.value)}
-            className="block w-full border rounded p-2" />
-        </label>
-        <label className="block text-sm">Grid cell (km)
-          <input type="number" step="0.1" min="0.1" value={cellKm} onChange={e => setCellKm(e.target.value)}
-            className="block w-full border rounded p-2" />
-        </label>
-      </div>
-      {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-      <button onClick={run} disabled={busy || !cutoffDate}
-        className="bg-slate-900 text-white rounded px-4 py-2 text-sm font-semibold disabled:opacity-50">
-        {busy ? 'Running…' : 'Run temporal split evaluation'}
-      </button>
+      <ScopeSummary scope={{ municipality, crime_type: crimeType }} />
+      <form onSubmit={run} className="space-y-3"
+        onInvalid={(event) => {
+          const settings = event.target instanceof HTMLInputElement ? event.target.closest('details') : null;
+          if (settings) settings.open = true;
+        }}>
+        <fieldset disabled={busy} className="min-w-0 space-y-3">
+          <legend className="sr-only">Later reports check</legend>
+          <label className="block max-w-xs">
+            <span className="ui-label">Cutoff date</span>
+            <input type="date" value={cutoffDate} required onChange={e => setCutoffDate(e.target.value)} className="ui-control" />
+          </label>
+          <details className="rounded-lg bg-workspace p-3">
+            <summary className="cursor-pointer text-sm font-semibold text-ink">Analysis settings</summary>
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              <label>
+                <span className="ui-label">Municipality</span>
+                <select value={municipality} onChange={e => setMunicipality(e.target.value)} className="ui-control">
+                  <option value="">All municipalities</option>
+                  {PPALMA_MUNICIPALITIES.map(m => <option key={m} value={m}>{m}</option>)}
+                </select>
+              </label>
+              <label>
+                <span className="ui-label">Crime type</span>
+                <select value={crimeType} onChange={e => setCrimeType(e.target.value)} className="ui-control">
+                  <option value="">All crime types</option>
+                  {CRIME_TYPES.map(c => <option key={c} value={c}>{c}</option>)}
+                </select>
+              </label>
+            </div>
+            <div className="mt-3 grid gap-3 sm:grid-cols-3">
+              <label>
+                <span className="ui-label">Neighborhood radius (km)</span>
+                <input type="number" step="any" min="0" max="50" required value={epsKm}
+                  onChange={e => setEpsKm(e.target.value)} className="ui-control" />
+              </label>
+              <label>
+                <span className="ui-label">Minimum samples</span>
+                <input type="number" step="1" min="2" max="50" required value={minSamples}
+                  onChange={e => setMinSamples(e.target.value)} className="ui-control" />
+              </label>
+              <label>
+                <span className="ui-label">Grid cell size (km)</span>
+                <input type="number" step="any" min="0" max="50" required value={cellKm}
+                  onChange={e => setCellKm(e.target.value)} className="ui-control" />
+              </label>
+            </div>
+          </details>
+        </fieldset>
+        {error && <p role="alert" className="ui-alert ui-alert-error">{error}</p>}
+        <button type="submit" disabled={busy || !cutoffDate} className="ui-button ui-button-primary">
+          {busy ? 'Running check…' : 'Run check'}
+        </button>
+      </form>
 
       {result && (
         <div className="border-t border-slate-200 pt-3 space-y-3">
           <p className="text-xs text-slate-500">{result.methodology}</p>
+          <p className="text-xs text-muted-ink">
+            Settings used · {result.eps_km} km radius · {result.min_samples} minimum samples · {result.cell_km} km grid
+          </p>
           <div className="grid grid-cols-2 gap-3 text-sm">
             <div className="bg-slate-50 rounded p-2">
               <div className="font-semibold text-slate-700">Training window</div>
@@ -106,18 +135,18 @@ export function TemporalSplitEvaluation() {
             <thead>
               <tr>
                 <th className="border p-1"></th>
-                <th className="border p-1">Actually recurred</th>
-                <th className="border p-1">Did not recur</th>
+                <th className="border p-1">Later report</th>
+                <th className="border p-1">No later report</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td className="border p-1 font-semibold">Predicted hotspot</td>
+                <td className="border p-1 font-semibold">Earlier hotspot</td>
                 <td className="border p-1 text-center bg-green-50">{result.true_positives} (TP)</td>
                 <td className="border p-1 text-center bg-red-50">{result.false_positives} (FP)</td>
               </tr>
               <tr>
-                <td className="border p-1 font-semibold">Not predicted</td>
+                <td className="border p-1 font-semibold">Other observed cell</td>
                 <td className="border p-1 text-center bg-red-50">{result.false_negatives} (FN)</td>
                 <td className="border p-1 text-center bg-green-50">{result.true_negatives} (TN)</td>
               </tr>
@@ -139,7 +168,7 @@ export function TemporalSplitEvaluation() {
             </div>
           </div>
 
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-2">
             <button onClick={() => downloadCsvText(result.predictions_csv, 'temporal_split_predictions.csv')}
               className="border border-slate-300 rounded px-3 py-1.5 text-xs font-semibold">
               Download predictions.csv
@@ -150,11 +179,11 @@ export function TemporalSplitEvaluation() {
             </button>
           </div>
           <p className="text-xs text-slate-500">
-            These two files use the same unit_id/predicted_label/reference_label format as the evaluation
-            export above — pair them with a real functional_tests_csv there for the full 90/10 workbook.
+            These CSV files contain the prediction and reference labels for this run. The 90/10 workbook
+            also requires actual functional test outcomes and documented reference provenance.
           </p>
         </div>
       )}
-    </section>
+    </div>
   );
 }

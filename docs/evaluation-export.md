@@ -1,6 +1,13 @@
 # Evaluation export
 
-Open **Reports → Evaluation export (90% / 10%)**. Supply three CSV files:
+For routine incident reporting, open **Reports** to use the current scope, or
+choose **Edit filters** to change it. **Open printable report** shows counts
+by municipality, crime type, and reporting year. Expand **Incident details**
+to include the individual records when printing, or use **Download CSV** for
+all records in the selected scope.
+
+Open **Reports → Hotspot evaluation → Build a 90/10 evaluation workbook**.
+Supply three CSV files:
 
 - System predictions: `unit_id,predicted_label`
 - Independently validated reference classification: `unit_id,reference_label`
@@ -40,18 +47,18 @@ Authenticated API clients can POST the CSV text as `predictions_csv`,
 `reference_csv`, and `functional_tests_csv`, together with `reference_source`,
 `validated_by`, and `scope`, to `/api/reports/evaluation`.
 
-## Temporal split evaluation (real-data alternative)
+## Evaluation against later reports
 
-The manual export above needs a `reference_csv` from a source independent of
-the algorithm. The PNP data-sharing request behind this study covers
-incident-level fields only (crime type, date, municipality, barangay,
-location, coordinates) — it does not include a separately certified hotspot
-list, so there is no such independent file to upload for a genuinely
-real-data evaluation.
+The manual export can use independently reviewed hotspot labels. The
+temporal evaluation compares earlier mapped clusters with later reported
+incidents using the available incident records.
 
-**Reports → Temporal split evaluation** solves this using only the incident
-data already covered by that request. Pick a cutoff date, dataset (synthetic
-or the uploaded PNP data), and DBSCAN/grid parameters. The tool then:
+Open **Reports → Hotspot evaluation → Check against later reports**. Pick a
+cutoff date. The check starts with the incident report's municipality and
+crime type. Open **Analysis settings** to change the scope or the DBSCAN and
+grid settings. The tool uses a fixed PPALMA grid and
+excludes locations that lack point-grade coordinates. Year-only records from
+the cutoff year are excluded when the cutoff falls within that year.
 
 1. Runs DBSCAN on incidents strictly before the cutoff date (the training
    window) to get predicted hotspot grid cells.
@@ -60,14 +67,20 @@ or the uploaded PNP data), and DBSCAN/grid parameters. The tool then:
    reference label.
 3. Computes the same confusion matrix, precision, recall, and F1 as above.
 
-Because the algorithm never sees the test-window incidents when producing its
-predictions, this is a genuine external validation — not circular — built
-entirely from data already licensed from PNP. It mirrors the predictive
-accuracy checks used in hotspot-policing literature, and it needs no separate
-PNP hotspot certification. It works over synthetic data for demonstration and
-over uploaded PNP data for the real result, via `POST
-/api/reports/evaluation/temporal-split` (`cutoff_date`, `source`, optional
-`municipality`/`crime_type`, `eps_km`, `min_samples`, `cell_km`). The
-generated `predictions_csv`/`reference_csv` use the same format as the manual
-export and can be paired with a real `functional_tests_csv` there for the
-full 90/10 workbook.
+Scores measure agreement with later reports in grid cells with usable records
+from either period. Include the cutoff, source, excluded counts, and grid
+settings when documenting results. The API is
+`POST /api/reports/evaluation/temporal-split`. The generated
+`predictions_csv` and `reference_csv` use the same format as the manual export.
+Pair them with recorded functional test outcomes for the 90/10 workbook.
+
+## Location sensitivity experiment
+
+Open **Reports → Hotspot evaluation → Test location sensitivity** and choose
+the percentage of eligible locations to move. It uses the incident report's
+filters. Open **Sample settings** to change the seed. The experiment moves a sample of point-grade records
+to their barangay centers within the reported municipality, then compares
+cluster counts, noise counts, and changes in clustered membership. It uses
+the same records and DBSCAN settings in both runs. The result includes the
+input fingerprint and seed for repetition. All changes stay in the
+experiment.

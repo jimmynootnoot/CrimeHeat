@@ -1,6 +1,6 @@
-from typing import Optional
+from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
@@ -13,12 +13,12 @@ router = APIRouter(prefix="/api/clusters", tags=["clusters"])
 
 @router.get("")
 def get_clusters(
-    year: Optional[int] = None,
+    year: Annotated[int | None, Query(ge=1, le=9999)] = None,
     crime_type: Optional[str] = None,
     municipality: Optional[str] = None,
     barangay: Optional[str] = None,
-    eps_km: Optional[float] = None,
-    min_samples: Optional[int] = None,
+    eps_km: Annotated[float | None, Query(gt=0, le=50)] = None,
+    min_samples: Annotated[int | None, Query(ge=2, le=1000)] = None,
     db: Session = Depends(get_db),
     _=Depends(get_current_user),
 ):

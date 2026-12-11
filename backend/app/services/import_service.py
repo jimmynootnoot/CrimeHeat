@@ -37,6 +37,7 @@ from app.core.taxonomy import (
 from app.models.incident import Incident
 from app.models.municipality import Municipality
 from app.services.locality import barangay_centroid, canonical_barangay, nearest_barangay
+from app.services.study_area import covers_location
 
 KNOWN_CRIME_TYPES = set(INDEX_CRIME_TYPES)
 
@@ -777,6 +778,12 @@ def validate_rows(
                 f"replaced with the {parsed['barangay']} barangay centroid",
             )
         elif parsed["coordinate_source"] != "barangay_centroid":
+            if not covers_location(municipality, lat, lon):
+                warn(
+                    row_num, "latitude/longitude",
+                    f"Coordinate falls outside the {municipality} boundary. Review the location. "
+                    "The record stays in municipality totals and is excluded from point analysis.",
+                )
             precision = (parsed.get("coordinate_precision") or "").lower()
             if precision in ("barangay_level", "generalized", "approximate"):
                 warn(
@@ -807,7 +814,7 @@ def commit_rows(
     source: str = "official",
     dataset_id: int | None = None,
 ) -> tuple[int, int]:
-    """Insert validated rows. Returns (inserted, skipped_existing)."""
+    """Stage validated rows in the caller's transaction."""
     municipalities = {m.name: m.id for m in db.query(Municipality).all()}
     inserted = 0
     skipped = 0
@@ -870,5 +877,4 @@ def commit_rows(
         )
         inserted += 1
 
-    db.commit()
     return inserted, skipped

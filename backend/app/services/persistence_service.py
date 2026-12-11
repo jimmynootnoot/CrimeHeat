@@ -41,12 +41,13 @@ import math
 from typing import Optional
 
 from shapely.geometry import MultiPoint, mapping as shapely_mapping
-from sqlalchemy import extract
 from sqlalchemy.orm import Session
 
+from app.core.taxonomy import CANONICAL_MUNICIPALITIES, normalize_municipality
 from app.models.incident import Incident
-from app.models.municipality import Municipality
 from app.models.persistence import PersistenceRecord
+from app.services.clustering import dbscan_labels
+from app.services.study_area import filter_incidents, is_point_location
 
 EARTH_RADIUS_KM = 6371.0088
 # ~100m at this latitude: keeps a single-point extent drawable.
@@ -77,14 +78,9 @@ def _cluster_year(
     lets the municipality comparison count how many eligible incidents fall
     inside a persistent cluster (SOP 3) rather than estimating it.
     """
-    import numpy as np
-    from sklearn.cluster import DBSCAN
-
     if len(points) < min_samples:
         return []
-    coords_rad = np.radians(points)
-    eps_rad = eps_km / EARTH_RADIUS_KM
-    labels = DBSCAN(eps=eps_rad, min_samples=min_samples, metric="haversine").fit_predict(coords_rad)
+    labels, _ = dbscan_labels(tuple(points), eps_km, min_samples)
 
     clusters = []
     for label in sorted(set(labels) - {-1}):
@@ -127,22 +123,30 @@ def _build_chains(
             continue
         year_clusters = _cluster_year(points, eps_km, min_samples, ids_by_year.get(year))
 
-        for cluster in year_clusters:
-            best_chain = None
-            best_dist = match_distance_km
-            for chain in chains:
-                dist = _haversine_km(chain["lat"], chain["lon"], cluster["lat"], cluster["lon"])
-                if dist <= best_dist:
-                    best_dist = dist
-                    best_chain = chain
+        candidates = []
+        for cluster_index, cluster in enumerate(year_clusters):
+            for chain_index, chain in enumerate(chains):
+                distance = _haversine_km(chain["lat"], chain["lon"], cluster["lat"], cluster["lon"])
+                if distance <= match_distance_km:
+                    candidates.append((distance, chain_index, cluster_index))
 
-            if best_chain is not None:
-                best_chain["lat"] = cluster["lat"]
-                best_chain["lon"] = cluster["lon"]
-                best_chain["years"].append(year)
-                best_chain["incident_ids"].extend(cluster["member_ids"])
-                best_chain["points"].extend(cluster["points"])
-            else:
+        matched_chains = set()
+        matched_clusters = set()
+        for _, chain_index, cluster_index in sorted(candidates):
+            if chain_index in matched_chains or cluster_index in matched_clusters:
+                continue
+            chain = chains[chain_index]
+            cluster = year_clusters[cluster_index]
+            chain["lat"] = cluster["lat"]
+            chain["lon"] = cluster["lon"]
+            chain["years"].append(year)
+            chain["incident_ids"].extend(cluster["member_ids"])
+            chain["points"].extend(cluster["points"])
+            matched_chains.add(chain_index)
+            matched_clusters.add(cluster_index)
+
+        for cluster_index, cluster in enumerate(year_clusters):
+            if cluster_index not in matched_clusters:
                 chains.append(
                     {
                         "lat": cluster["lat"],
@@ -180,13 +184,36 @@ def classify_chain(
     """Return (category, persistence_score, present_in_latest_period)."""
     score = len(years_present) / total_periods_analyzed
     present_in_latest = years_present[-1] == latest_year
-    if score >= score_threshold:
-        category = "active_persistent" if present_in_latest else "historical_persistent"
-    elif len(years_present) >= 2:
-        category = "intermittent"
-    else:
+    if len(years_present) == 1:
         category = "temporary"
+    elif score >= score_threshold:
+        category = "active_persistent" if present_in_latest else "historical_persistent"
+    else:
+        category = "intermittent"
     return category, score, present_in_latest
+
+
+def _scope_observations(db: Session, *, municipality=None, barangay=None, crime_type=None):
+    query = filter_incidents(
+        db.query(Incident), Incident, municipality=municipality, barangay=barangay, crime_type=crime_type,
+    )
+    years = set()
+    points_by_year = {}
+    ids_by_year = {}
+    municipality_totals = {}
+    excluded = 0
+    for incident in query.order_by(Incident.id):
+        name, _ = normalize_municipality(incident.municipality)
+        year = incident.incident_date.year
+        years.add(year)
+        municipality_totals[name] = municipality_totals.get(name, 0) + 1
+        if is_point_location(incident):
+            key = (name, year)
+            points_by_year.setdefault(key, []).append((incident.latitude, incident.longitude))
+            ids_by_year.setdefault(key, []).append(incident.id)
+        else:
+            excluded += 1
+    return sorted(years), points_by_year, ids_by_year, municipality_totals, excluded
 
 
 def recompute_persistence(
@@ -198,48 +225,21 @@ def recompute_persistence(
     municipality: Optional[str] = None,
     barangay: Optional[str] = None,
     crime_type: Optional[str] = None,
-) -> list[PersistenceRecord]:
-    municipalities_query = db.query(Municipality)
-    if municipality:
-        municipalities_query = municipalities_query.filter(Municipality.name == municipality)
-    municipalities = municipalities_query.all()
-
-    all_years = sorted(
-        {
-            int(y[0])
-            for y in db.query(extract("year", Incident.incident_date)).distinct().all()
-        }
+) -> tuple[list[PersistenceRecord], list[int], int]:
+    all_years, points_by_muni_year, ids_by_muni_year, municipality_totals, excluded = _scope_observations(
+        db, municipality=municipality, barangay=barangay, crime_type=crime_type,
     )
     if not all_years:
-        return []
+        return [], [], 0
     latest_year = all_years[-1]
     total_periods_analyzed = len(all_years)
 
-    # Fetch every candidate incident in a single round trip and group by
-    # (municipality, year) in Python, rather than issuing one query per
-    # municipality per year — that N+1 pattern is what made this endpoint
-    # take 20+ seconds against a remote DB (6 munis x 10 years = 60 round
-    # trips at ~300-400ms latency each).
-    muni_ids = [muni.id for muni in municipalities]
-    incidents_query = db.query(Incident).filter(Incident.municipality_id.in_(muni_ids))
-    if barangay:
-        incidents_query = incidents_query.filter(Incident.barangay == barangay)
-    if crime_type:
-        incidents_query = incidents_query.filter(Incident.crime_type == crime_type)
-
-    points_by_muni_year: dict[tuple[int, int], list[tuple[float, float]]] = {}
-    ids_by_muni_year: dict[tuple[int, int], list[int]] = {}
-    for incident in incidents_query.all():
-        key = (incident.municipality_id, incident.incident_date.year)
-        points_by_muni_year.setdefault(key, []).append((incident.latitude, incident.longitude))
-        ids_by_muni_year.setdefault(key, []).append(incident.id)
-
     records: list[PersistenceRecord] = []
 
-    for muni in municipalities:
+    for name in sorted(municipality_totals):
         chains = _build_chains(
-            {y: points_by_muni_year.get((muni.id, y), []) for y in all_years},
-            {y: ids_by_muni_year.get((muni.id, y), []) for y in all_years},
+            {y: points_by_muni_year.get((name, y), []) for y in all_years},
+            {y: ids_by_muni_year.get((name, y), []) for y in all_years},
             all_years,
             eps_km,
             min_samples,
@@ -254,7 +254,7 @@ def recompute_persistence(
 
             records.append(
                 PersistenceRecord(
-                    municipality=muni.name,
+                    municipality=name,
                     barangay=barangay,
                     crime_type=crime_type,
                     category=category,
@@ -268,7 +268,7 @@ def recompute_persistence(
                 )
             )
 
-    return records
+    return records, all_years, excluded
 
 
 def compare_municipalities(
@@ -293,11 +293,7 @@ def compare_municipalities(
     those conditions are not met the comparison is returned descriptively with
     the reason stated, as the methodology requires.
     """
-    municipalities = db.query(Municipality).order_by(Municipality.name).all()
-
-    all_years = sorted(
-        {int(y[0]) for y in db.query(extract("year", Incident.incident_date)).distinct().all()}
-    )
+    all_years, points_by_muni_year, ids_by_muni_year, totals_by_muni, _ = _scope_observations(db, crime_type=crime_type)
     if not all_years:
         return {
             "municipalities": [],
@@ -308,26 +304,13 @@ def compare_municipalities(
     latest_year = all_years[-1]
     total_periods_analyzed = len(all_years)
 
-    incidents_query = db.query(Incident)
-    if crime_type:
-        incidents_query = incidents_query.filter(Incident.crime_type == crime_type)
-
-    points_by_muni_year: dict[tuple[int, int], list[tuple[float, float]]] = {}
-    ids_by_muni_year: dict[tuple[int, int], list[int]] = {}
-    totals_by_muni: dict[int, int] = {}
-    for incident in incidents_query.all():
-        key = (incident.municipality_id, incident.incident_date.year)
-        points_by_muni_year.setdefault(key, []).append((incident.latitude, incident.longitude))
-        ids_by_muni_year.setdefault(key, []).append(incident.id)
-        totals_by_muni[incident.municipality_id] = totals_by_muni.get(incident.municipality_id, 0) + 1
-
     rows = []
     scores_by_muni: list[list[float]] = []
 
-    for muni in municipalities:
+    for name in CANONICAL_MUNICIPALITIES:
         chains = _build_chains(
-            {y: points_by_muni_year.get((muni.id, y), []) for y in all_years},
-            {y: ids_by_muni_year.get((muni.id, y), []) for y in all_years},
+            {y: points_by_muni_year.get((name, y), []) for y in all_years},
+            {y: ids_by_muni_year.get((name, y), []) for y in all_years},
             all_years,
             eps_km,
             min_samples,
@@ -348,10 +331,10 @@ def compare_municipalities(
                 persistent_count += 1
                 persistent_incident_ids.update(chain["incident_ids"])
 
-        total_incidents = totals_by_muni.get(muni.id, 0)
+        total_incidents = totals_by_muni.get(name, 0)
         rows.append(
             {
-                "municipality": muni.name,
+                "municipality": name,
                 "total_incidents": total_incidents,
                 "cluster_chains": len(chains),
                 "persistent_clusters": persistent_count,

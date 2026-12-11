@@ -43,4 +43,4 @@ apiClient.interceptors.response.use(
 export const DATA_SOURCE = import.meta.env.VITE_DATA_SOURCE ?? 'official';
 
 export const APP_NAME =
-  import.meta.env.VITE_APP_NAME ?? 'PPALMA Persistent Crime Pattern Analysis Tool';
+  import.meta.env.VITE_APP_NAME ?? 'Crimeheat';

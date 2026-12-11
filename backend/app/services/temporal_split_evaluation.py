@@ -1,40 +1,19 @@
-"""External algorithmic evaluation via a temporal train/test split.
-
-The PNP data-sharing request behind this dataset covers incident-level fields
-only (crime type, date, municipality, barangay, location, coordinates) — it
-does not include a separately certified list of confirmed hotspots. Without
-that, comparing DBSCAN's output to a reference has nowhere to get a reference
-from, other than the same incidents the algorithm already sees, which would be
-circular.
-
-This module avoids that by holding out time instead of asking for a second
-dataset: clusters are detected using only incidents strictly before a cutoff
-date (the training window), and the reference label for each spatial unit is
-whether an incident actually, independently occurred there on or after the
-cutoff (the test window). The algorithm never sees the test-window incidents
-when producing its predictions, so the comparison is a genuine, non-circular
-external validation — the same "predictive accuracy" logic used to validate
-hotspot policing in the literature — built entirely from data already covered
-by the PNP request. It is not a substitute for an independently certified
-hotspot list; it is what real-data validation looks like when the licensed
-input is incident records only.
-
-Runs over the uploaded PNP incidents (`source='official'`); any other stored
-provenance value can be scored the same way by passing it as `source`.
-"""
+﻿"""Compare earlier DBSCAN cells with later reported incidents in a fixed grid."""
 import math
 from collections import Counter
 from datetime import date
 from typing import Optional
 
-import numpy as np
-from sklearn.cluster import DBSCAN
 from sqlalchemy.orm import Session
 
 from app.models.incident import Incident
+from app.services.clustering import dbscan_labels
+from app.services.study_area import filter_incidents, is_point_location
 
-EARTH_RADIUS_KM = 6371.0088
 KM_PER_DEGREE_LATITUDE = 111.32
+GRID_ORIGIN_LATITUDE = 6.9
+GRID_ORIGIN_LONGITUDE = 124.3
+GRID_REFERENCE_LATITUDE = 7.3
 
 
 def _grid_unit_id(
@@ -56,37 +35,41 @@ def run_temporal_split_evaluation(
     min_samples: int = 4,
     cell_km: float = 1.0,
 ) -> dict:
-    query = db.query(Incident).filter(Incident.source == source)
-    if municipality:
-        query = query.filter(Incident.municipality == municipality)
-    if crime_type:
-        query = query.filter(Incident.crime_type == crime_type)
-    incidents = query.order_by(Incident.incident_date).all()
-
-    train = [i for i in incidents if i.incident_date < cutoff_date]
-    test = [i for i in incidents if i.incident_date >= cutoff_date]
+    query = filter_incidents(
+        db.query(Incident).filter(Incident.source == source), Incident, municipality=municipality, crime_type=crime_type,
+    )
+    train, test = [], []
+    excluded_location = excluded_date = 0
+    for incident in query.order_by(Incident.incident_date, Incident.id):
+        if not is_point_location(incident):
+            excluded_location += 1
+        elif (
+            (cutoff_date.month, cutoff_date.day) != (1, 1)
+            and incident.date_precision == "year_only"
+            and incident.incident_date.year == cutoff_date.year
+        ):
+            excluded_date += 1
+        elif incident.incident_date < cutoff_date:
+            train.append(incident)
+        else:
+            test.append(incident)
     if not train:
         raise ValueError("No incidents fall before the cutoff date; choose a later cutoff.")
     if not test:
         raise ValueError("No incidents fall on or after the cutoff date; choose an earlier cutoff.")
 
-    # One grid, built over both windows together, so a unit means the same
-    # place whether it is being scored as a prediction or as a reference.
+    # Fix the grid anchor independently of both incident windows.
     all_incidents = train + test
-    lats = [i.latitude for i in all_incidents]
-    lons = [i.longitude for i in all_incidents]
-    min_lat, min_lon = min(lats), min(lons)
-    mean_lat = sum(lats) / len(lats)
     cell_lat_deg = cell_km / KM_PER_DEGREE_LATITUDE
-    cell_lon_deg = cell_km / (KM_PER_DEGREE_LATITUDE * math.cos(math.radians(mean_lat)))
+    cell_lon_deg = cell_km / (KM_PER_DEGREE_LATITUDE * math.cos(math.radians(GRID_REFERENCE_LATITUDE)))
 
     def unit_id(incident: Incident) -> str:
-        return _grid_unit_id(incident.latitude, incident.longitude, min_lat, min_lon, cell_lat_deg, cell_lon_deg)
+        return _grid_unit_id(
+            incident.latitude, incident.longitude, GRID_ORIGIN_LATITUDE, GRID_ORIGIN_LONGITUDE, cell_lat_deg, cell_lon_deg,
+        )
 
     # --- Predicted: DBSCAN sees the training window only ---
-    coords_rad = np.radians([[i.latitude, i.longitude] for i in train])
-    eps_rad = eps_km / EARTH_RADIUS_KM
-    labels = DBSCAN(eps=eps_rad, min_samples=min_samples, metric="haversine").fit(coords_rad).labels_
+    labels, _ = dbscan_labels(tuple((i.latitude, i.longitude) for i in train), eps_km, min_samples)
     predicted_units = {unit_id(incident) for incident, label in zip(train, labels) if label != -1}
 
     # --- Reference: did a real incident actually occur here afterward? ---
@@ -129,6 +112,8 @@ def run_temporal_split_evaluation(
         "eps_km": eps_km,
         "min_samples": min_samples,
         "cell_km": cell_km,
+        "excluded_location_count": excluded_location,
+        "excluded_date_count": excluded_date,
         "train_cluster_count": len(set(labels) - {-1}),
         "train_noise_count": int(sum(1 for label in labels if label == -1)),
         "active_unit_count": len(active_units),
@@ -146,8 +131,9 @@ def run_temporal_split_evaluation(
         "methodology": (
             f"Temporal hold-out split: clusters were detected using only incidents before "
             f"{cutoff_date.isoformat()} (training window). The reference label for each "
-            f"{cell_km:g} km grid cell records whether an incident actually occurred there on "
-            f"or after that date (test window), independently of the clustering step. "
-            "No externally supplied ground truth was used."
+            f"{cell_km:g} km cell in a fixed PPALMA grid records whether a mapped incident was reported there "
+            f"on or after that date. Only cells with reports in either window are scored. "
+            f"Excluded {excluded_location} records without point-grade locations and "
+            f"{excluded_date} year-only records that could fall on either side of the cutoff."
         ),
     }

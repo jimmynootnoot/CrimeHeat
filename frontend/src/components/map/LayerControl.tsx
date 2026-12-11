@@ -42,7 +42,7 @@ export function LayerControl({
   if (relevant.length === 0) return null;
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-3 shadow">
+    <div className="ui-panel p-3">
       <h4 className="mb-2 text-xs font-semibold text-slate-700">Layers</h4>
       <div className="space-y-1.5">
         {relevant.map((layer) => (

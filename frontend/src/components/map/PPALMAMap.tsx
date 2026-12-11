@@ -1,19 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { MapContainer, TileLayer, useMap } from 'react-leaflet';
+﻿import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MapContainer, TileLayer, ZoomControl, useMap } from 'react-leaflet';
 import L, { type LatLngBounds } from 'leaflet';
+import type { FeatureCollection, MultiPolygon, Polygon } from 'geojson';
+import { fetchMunicipalityBoundaries } from '../../api/endpoints';
 import { BoundaryLayer } from './BoundaryLayer';
 import { StudyAreaMask } from './StudyAreaMask';
-import { IncidentLayer } from './IncidentLayer';
+import { IncidentLayer, type HeatPoint } from './IncidentLayer';
 import { ClusterLayer } from './ClusterLayer';
 import { PersistenceLayer } from './PersistenceLayer';
 import { HeatmapLayer } from './HeatmapLayer';
 import { ScaleBarControl } from './ScaleBarControl';
 import { MapViewControls } from './MapViewControls';
 import { fitResultBounds } from './mapBounds';
+import { ErrorState } from '../ui/ErrorState';
 import type {
   AnalysisMetadata,
   ClusterFeatureProperties,
-  Incident,
   MapFilterState,
   MapLayerVisibility,
   MapMode,
@@ -34,7 +36,6 @@ export function PPALMAMap({
   barangayFocus,
   localityBoundsReady,
   onMunicipalityClick,
-  onMunicipalityBoundsReady,
   onSelectCluster,
   onSelectPersistence,
   onMetadata,
@@ -52,58 +53,99 @@ export function PPALMAMap({
   barangayFocus: [number, number] | null;
   localityBoundsReady: boolean;
   onMunicipalityClick: (name: string) => void;
-  onMunicipalityBoundsReady?: (name: string, bounds: LatLngBounds) => void;
   onSelectCluster: (props: ClusterFeatureProperties) => void;
   onSelectPersistence: (props: PersistenceFeatureProperties) => void;
   onMetadata: (meta: AnalysisMetadata) => void;
   onLoadingChange?: (loading: boolean) => void;
   onError: (error: string | null) => void;
 }) {
-  const boundaryBoundsRef = useRef<LatLngBounds | null>(null);
-  const [boundaryBounds, setBoundaryBounds] = useState<LatLngBounds | null>(null);
-  const [municipalityBounds, setMunicipalityBounds] = useState<Record<string, LatLngBounds>>({});
+  const [boundaries, setBoundaries] = useState<FeatureCollection<Polygon | MultiPolygon> | null>(null);
+  const [boundaryError, setBoundaryError] = useState(false);
+  const [boundaryRevision, setBoundaryRevision] = useState(0);
+  const municipalityBounds = useMemo(() => {
+    const bounds: Record<string, LatLngBounds> = {};
+    for (const feature of boundaries?.features ?? []) {
+      const name = feature.properties?.name as string;
+      const featureBounds = L.geoJSON(feature).getBounds();
+      bounds[name] = bounds[name] ? bounds[name].extend(featureBounds) : featureBounds;
+    }
+    return bounds;
+  }, [boundaries]);
+  const boundaryBounds = useMemo(() => {
+    const bounds = L.latLngBounds([]);
+    for (const value of Object.values(municipalityBounds)) bounds.extend(value);
+    return bounds;
+  }, [municipalityBounds]);
+  const panBounds = useMemo(() => boundaryBounds.isValid() ? boundaryBounds.pad(0.12) : undefined, [boundaryBounds]);
+
+  useEffect(() => {
+    let active = true;
+    fetchMunicipalityBoundaries()
+      .then((data) => { if (active) setBoundaries(data); })
+      .catch(() => { if (active) setBoundaryError(true); });
+    return () => { active = false; };
+  }, [boundaryRevision]);
   const scope = JSON.stringify([mode, filters.municipality, filters.barangay, filters.crime_type,
-    mode === 'persistence' ? filters.persistence_category : filters.year, analysisRevision]);
-  const [incidentResult, setIncidentResult] = useState<{ scope: string; points: [number, number][] } | null>(null);
+    mode === 'persistence' ? 'all' : filters.year, analysisRevision]);
+  const [incidentResult, setIncidentResult] = useState<{ scope: string; points: HeatPoint[] } | null>(null);
   const [analysisBounds, setAnalysisBounds] = useState<{ scope: string; bounds: LatLngBounds | null } | null>(null);
   const visiblePoints = incidentResult?.scope === scope ? incidentResult.points : [];
-  const handleIncidentsLoaded = useCallback((incidents: Incident[]) => {
-    setIncidentResult({ scope, points: incidents.map((i) => [i.latitude, i.longitude]) });
+  const handleIncidentsLoaded = useCallback((points: HeatPoint[]) => {
+    setIncidentResult({ scope, points });
   }, [scope]);
   const handleBoundsChange = useCallback((bounds: LatLngBounds | null) => {
     setAnalysisBounds({ scope, bounds });
   }, [scope]);
   const visibleBounds = mode === 'incident'
-    ? (layerVisibility.incidents || layerVisibility.heatmap) && visiblePoints.length > 0 ? L.latLngBounds(visiblePoints) : null
+    ? (layerVisibility.incidents || layerVisibility.heatmap) && visiblePoints.length > 0
+      ? L.latLngBounds(visiblePoints.map(([lat, lon]) => [lat, lon]))
+      : null
     : (mode !== 'persistence' || layerVisibility.persistence) && analysisBounds?.scope === scope ? analysisBounds.bounds : null;
 
+  if (!boundaries) {
+    return (
+      <div className="flex h-full items-center justify-center bg-slate-200">
+        {boundaryError
+          ? <ErrorState message="Could not load the six PPALMA boundaries." onRetry={() => {
+              setBoundaryError(false);
+              setBoundaryRevision((revision) => revision + 1);
+            }} />
+          : <p role="status" className="text-sm text-slate-600">Loading the PPALMA study area…</p>}
+      </div>
+    );
+  }
+
   return (
-    <MapContainer center={PPALMA_CENTER} zoom={10} scrollWheelZoom className="h-full w-full">
+    <MapContainer center={PPALMA_CENTER} zoom={10} maxBounds={panBounds} maxBoundsViscosity={1} scrollWheelZoom zoomControl={false} className="h-full w-full">
+      <ZoomControl position="topright" />
       <TileLayer
-        url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+        url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        bounds={boundaryBounds}
+        noWrap
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
       />
       <ScaleBarControl />
-      <StudyAreaMask bounds={boundaryBounds} />
+      <StudyAreaMask boundaries={boundaries} />
+      <StudyAreaZoom bounds={boundaryBounds} />
       {layerVisibility.boundaries && (
         <BoundaryLayer
+          boundaries={boundaries}
+          municipalityBounds={municipalityBounds}
           onMunicipalityClick={onMunicipalityClick}
-          activeMunicipality={activeMunicipality}
+          activeMunicipality={activeMunicipality ?? (filters.municipality || null)}
           incidentCounts={incidentCounts}
-          initialFitEnabled={!filters.municipality}
-          onBoundsReady={(b) => {
-            boundaryBoundsRef.current = b;
-            setBoundaryBounds(b);
-          }}
-          onMunicipalityBoundsReady={onMunicipalityBoundsReady}
-          onInternalMunicipalityBoundsReady={(name, bounds) => {
-            setMunicipalityBounds((current) => current[name] ? current : { ...current, [name]: bounds });
-          }}
         />
       )}
 
       {mode === 'incident' && (layerVisibility.incidents || layerVisibility.heatmap) && (
-        <IncidentLayer key={scope} filters={filters} showMarkers={layerVisibility.incidents} onIncidentsLoaded={handleIncidentsLoaded} />
+        <IncidentLayer
+          key={scope}
+          filters={filters}
+          showMarkers={layerVisibility.incidents}
+          onIncidentsLoaded={handleIncidentsLoaded}
+          onLoadingChange={onLoadingChange}
+          onError={onError}
+        />
       )}
       {mode === 'incident' && layerVisibility.heatmap && <HeatmapLayer points={visiblePoints} />}
 
@@ -132,6 +174,7 @@ export function PPALMAMap({
           onMetadata={onMetadata}
           onLoadingChange={onLoadingChange}
           onBoundsChange={handleBoundsChange}
+          onError={onError}
         />
       )}
 
@@ -144,11 +187,30 @@ export function PPALMAMap({
         localityBoundsReady={localityBoundsReady}
       />
 
-      <MapViewControlsWrapper boundaryBoundsRef={boundaryBoundsRef} visibleBounds={visibleBounds} />
+      <div className="leaflet-bottom leaflet-right" style={{ marginBottom: 30 }}>
+        <div className="leaflet-control">
+          <MapViewControls boundaryBounds={boundaryBounds} visibleBounds={visibleBounds} />
+        </div>
+      </div>
     </MapContainer>
   );
 }
 
+function StudyAreaZoom({ bounds }: { bounds: LatLngBounds }) {
+  const map = useMap();
+  useEffect(() => {
+    function updateMinZoom() {
+      // Ask Leaflet for the fit zoom without using the previous limit as input.
+      map.setMinZoom(0);
+      const zoom = map.getBoundsZoom(bounds, false, L.point(64, 48));
+      if (Number.isFinite(zoom)) map.setMinZoom(Math.max(0, zoom));
+    }
+    updateMinZoom();
+    map.on('resize', updateMinZoom);
+    return () => { map.off('resize', updateMinZoom); };
+  }, [bounds, map]);
+  return null;
+}
 function LocalityAutoFit({
   municipality,
   barangay,
@@ -209,25 +271,4 @@ function LocalityAutoFit({
   }, [map, municipality, barangay, municipalityBounds, filteredIncidentBounds, barangayFocus, localityBoundsReady]);
 
   return null;
-}
-
-/** Small indirection so MapViewControls (which needs useMap()) can read the
- * latest refs/state without re-mounting the whole map. */
-function MapViewControlsWrapper({
-  boundaryBoundsRef,
-  visibleBounds,
-}: {
-  boundaryBoundsRef: React.RefObject<LatLngBounds | null>;
-  visibleBounds: LatLngBounds | null;
-}) {
-  return (
-    <div className="leaflet-top leaflet-right" style={{ marginTop: 180 }}>
-      <div className="leaflet-control">
-        <MapViewControls
-          getBoundaryBounds={() => boundaryBoundsRef.current}
-          visibleBounds={visibleBounds}
-        />
-      </div>
-    </div>
-  );
 }

@@ -1,11 +1,12 @@
 export function ErrorState({ message, onRetry }: { message: string; onRetry?: () => void }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 py-10 text-center">
-      <p className="text-sm font-medium text-red-600">{message}</p>
+    <div className="ui-alert ui-alert-error flex flex-wrap items-center justify-between gap-2">
+      <p role="alert" className="flex-1 font-medium">{message}</p>
       {onRetry && (
         <button
+          type="button"
           onClick={onRetry}
-          className="rounded border border-red-300 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-50"
+          className="ui-button min-h-8 px-2.5 py-1 text-xs"
         >
           Retry
         </button>

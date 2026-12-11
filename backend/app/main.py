@@ -24,7 +24,7 @@ def _frontend_origins(configured_origin: str) -> list[str]:
     ]
 
 app = FastAPI(
-    title="PPALMA Crime Mapping Tool API",
+    title="Crimeheat API",
     description="Spatio-temporal crime hotspot analysis over the official PNP incident dataset.",
 )
 

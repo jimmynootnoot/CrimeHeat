@@ -6,7 +6,6 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user
 from app.core.config import get_settings
 from app.db.session import get_db
-from app.models.persistence import PersistenceRecord
 from app.services.persistence_service import recompute_persistence
 
 router = APIRouter(prefix="/api/persistence", tags=["persistence"])
@@ -23,13 +22,7 @@ def get_persistence(
 ):
     settings = get_settings()
 
-    query = db.query(PersistenceRecord)
-    if municipality:
-        query = query.filter(PersistenceRecord.municipality == municipality)
-    query.delete(synchronize_session=False)
-    db.commit()
-
-    records = recompute_persistence(
+    records, observed_years, excluded = recompute_persistence(
         db,
         eps_km=settings.dbscan_eps_km,
         min_samples=settings.dbscan_min_samples,
@@ -39,21 +32,14 @@ def get_persistence(
         barangay=barangay,
         crime_type=crime_type,
     )
-    db.add_all(records)
-    db.commit()
-
-    # The most recent period in scope — used to report latest-period presence
-    # explicitly (SOP 2) rather than leaving it implied by the category.
-    latest_analyzed_year = max(
-        (r.periods_present[-1] for r in records if r.periods_present), default=None
-    )
+    latest_analyzed_year = observed_years[-1] if observed_years else None
 
     features = []
-    for r in records:
+    for record_id, r in enumerate(records, start=1):
         if category and category != "all" and r.category != category:
             continue
         properties = {
-            "persistence_id": r.id,
+            "persistence_id": record_id,
             "municipality": r.municipality,
             "category": r.category,
             "periods_present": r.periods_present,
@@ -64,6 +50,7 @@ def get_persistence(
             # The study states persistence score as a percentage.
             "persistence_score_percent": round(r.persistence_score * 100, 2),
             "total_periods_analyzed": r.total_periods_analyzed,
+            "observed_years": observed_years,
             "first_year": r.periods_present[0] if r.periods_present else None,
             "latest_year": r.periods_present[-1] if r.periods_present else None,
             "present_in_latest_period": (
@@ -97,6 +84,9 @@ def get_persistence(
             "min_samples": settings.dbscan_min_samples,
             "match_distance_km": settings.persistence_match_distance_km,
             "persistence_score_threshold": settings.persistence_score_threshold,
+            "observed_years": observed_years,
+            "incidents_excluded": excluded,
+            "cluster_count": len(records),
         },
         "features": features,
     }

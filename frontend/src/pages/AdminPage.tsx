@@ -2,6 +2,9 @@ import { useEffect, useState, type FormEvent } from 'react';
 import axios from 'axios';
 import { createUserAccount, fetchUsers, type ManagedUser } from '../api/endpoints';
 import { ROLE_DESCRIPTIONS, ROLE_LABELS, type UserRole } from '../types';
+import { EmptyState } from '../components/ui/EmptyState';
+import { ErrorState } from '../components/ui/ErrorState';
+import { PageHeader } from '../components/ui/PageHeader';
 
 export function AdminPage() {
   const [users, setUsers] = useState<ManagedUser[]>([]);
@@ -9,16 +12,17 @@ export function AdminPage() {
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<UserRole>('pnp_personnel');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
   function loadUsers() {
     setLoading(true);
-    setError('');
+    setLoadError(false);
     fetchUsers()
       .then(setUsers)
-      .catch(() => setError('Could not load user accounts.'))
+      .catch(() => setLoadError(true))
       .finally(() => setLoading(false));
   }
 
@@ -45,29 +49,20 @@ export function AdminPage() {
   }
 
   return (
-    <div className="h-full overflow-y-auto bg-slate-50 p-6">
-      <div className="mx-auto max-w-5xl space-y-6">
-        <div>
-          <div className="flex items-center gap-2">
-            <h1 className="text-xl font-bold text-slate-900">Manage User Accounts</h1>
-            <span className="rounded-full bg-amber-200 px-2.5 py-1 text-xs font-bold uppercase tracking-wide text-amber-950">
-              Administrator only
-            </span>
-          </div>
-          <p className="mt-1 text-sm text-slate-500">
-            Administrator-only access for creating accounts and assigning system roles.
-          </p>
-        </div>
+    <div className="ui-page ui-page-narrow">
+        <PageHeader title="User management" description="Create accounts and assign access for PNP personnel and administrators." />
 
         <div className="grid gap-6 lg:grid-cols-[minmax(0,2fr)_minmax(18rem,1fr)]">
-          <section className="overflow-hidden rounded-lg border border-slate-200 bg-white shadow-sm">
-            <div className="border-b border-slate-200 px-4 py-3">
+          <section className="ui-panel overflow-hidden">
+            <div className="border-b border-divider px-4 py-3">
               <h2 className="font-semibold text-slate-900">User accounts</h2>
             </div>
             {loading ? (
-              <p className="p-4 text-sm text-slate-500">Loading accounts…</p>
+              <p role="status" className="p-4 text-sm text-muted-ink">Loading accounts…</p>
+            ) : loadError ? (
+              <div className="p-4"><ErrorState message="Could not load user accounts." onRetry={loadUsers} /></div>
             ) : users.length === 0 ? (
-              <p className="p-4 text-sm text-slate-500">No accounts found.</p>
+              <EmptyState title="No accounts found" />
             ) : (
               <div className="overflow-x-auto">
                 <table className="min-w-full text-left text-sm">
@@ -88,29 +83,28 @@ export function AdminPage() {
             )}
           </section>
 
-          <form onSubmit={submit} className="h-fit space-y-4 rounded-lg border border-slate-200 bg-white p-4 shadow-sm">
+          <form onSubmit={submit} className="ui-panel h-fit space-y-4 p-4">
             <h2 className="font-semibold text-slate-900">Create account</h2>
             <label className="block text-sm font-medium text-slate-700">Email
-              <input type="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-3 py-2" />
+              <input type="email" required value={email} onChange={(event) => setEmail(event.target.value)} className="ui-control mt-1" />
             </label>
             <label className="block text-sm font-medium text-slate-700">Temporary password
-              <input type="password" required minLength={8} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} className="mt-1 block w-full rounded border border-slate-300 px-3 py-2" />
+              <input type="password" autoComplete="new-password" required minLength={8} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} className="ui-control mt-1" />
               <span className="mt-1 block text-xs font-normal text-slate-500">At least 8 characters. Share it securely.</span>
             </label>
             <label className="block text-sm font-medium text-slate-700">Role
-              <select value={role} onChange={(event) => setRole(event.target.value as UserRole)} className="mt-1 block w-full rounded border border-slate-300 px-3 py-2">
+              <select value={role} onChange={(event) => setRole(event.target.value as UserRole)} className="ui-control mt-1">
                 {(Object.keys(ROLE_LABELS) as UserRole[]).map((value) => <option key={value} value={value}>{ROLE_LABELS[value]}</option>)}
               </select>
               <span className="mt-1 block text-xs font-normal text-slate-500">{ROLE_DESCRIPTIONS[role]}</span>
             </label>
-            {error && <p role="alert" className="rounded bg-red-50 p-2 text-sm text-red-700">{error}</p>}
-            {success && <p className="rounded bg-emerald-50 p-2 text-sm text-emerald-800">{success}</p>}
-            <button disabled={saving} className="w-full rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">
+            {error && <p role="alert" className="ui-alert ui-alert-error">{error}</p>}
+            {success && <p role="status" className="ui-alert border-accent/20 bg-accent-soft text-accent-strong">{success}</p>}
+            <button disabled={saving} className="ui-button ui-button-primary w-full">
               {saving ? 'Creating…' : 'Create account'}
             </button>
           </form>
         </div>
-      </div>
     </div>
   );
 }

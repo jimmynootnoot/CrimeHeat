@@ -1,4 +1,4 @@
-import { PERSISTENCE_CATEGORY_LABELS, type MapFilterState, type MapLayerVisibility, type MapMode, type PersistenceCategory } from '../../types';
+import { PERSISTENCE_CATEGORY_DESCRIPTIONS, PERSISTENCE_CATEGORY_LABELS, type MapLayerVisibility, type MapMode, type PersistenceCategory } from '../../types';
 import { PERSISTENCE_STYLES } from './persistenceStyles';
 
 const CATEGORY_ORDER: PersistenceCategory[] = [
@@ -8,21 +8,9 @@ const CATEGORY_ORDER: PersistenceCategory[] = [
   'temporary',
 ];
 
-function activeFilterChips(filters: MapFilterState, mode: MapMode): string[] {
-  const chips: string[] = [];
-  if (filters.municipality) chips.push(filters.municipality);
-  if (filters.barangay) chips.push(filters.barangay);
-  if (filters.crime_type) chips.push(filters.crime_type);
-  if (mode !== 'persistence' && filters.year !== 'all') chips.push(String(filters.year));
-  if (mode === 'persistence' && filters.persistence_category !== 'all') chips.push(PERSISTENCE_CATEGORY_LABELS[filters.persistence_category as PersistenceCategory]);
-  return chips;
-}
-
-export function MapLegend({ mode, filters, visibility }: { mode: MapMode; filters: MapFilterState; visibility: MapLayerVisibility }) {
-  const chips = activeFilterChips(filters, mode);
-
+export function MapLegend({ mode, visibility }: { mode: MapMode; visibility: MapLayerVisibility }) {
   return (
-    <div className="w-64 space-y-2 rounded-lg border border-slate-200 bg-white p-3 text-xs">
+    <div className="space-y-2 border-t border-divider p-3 text-xs">
       {mode === 'persistence' && visibility.persistence && (
         <div className="space-y-1">
           <h4 className="mb-1 font-semibold text-slate-700">Persistence category</h4>
@@ -33,9 +21,9 @@ export function MapLegend({ mode, filters, visibility }: { mode: MapMode; filter
           {CATEGORY_ORDER.map((cat) => {
             const style = PERSISTENCE_STYLES[cat];
             return (
-              <div key={cat} className="flex items-center gap-2">
+              <div key={cat} className="flex items-start gap-2">
                 <span
-                  className="inline-block h-3 w-4 rounded-sm"
+                  className="mt-0.5 inline-block h-3 w-4 shrink-0 rounded-sm"
                   style={{
                     backgroundColor: style.fillColor,
                     border: `${style.weight}px ${
@@ -44,7 +32,10 @@ export function MapLegend({ mode, filters, visibility }: { mode: MapMode; filter
                     opacity: 0.4 + style.fillOpacity * 0.6,
                   }}
                 />
-                <span className="text-slate-600">{PERSISTENCE_CATEGORY_LABELS[cat]}</span>
+                <span className="text-muted-ink">
+                  <strong className="block text-ink">{PERSISTENCE_CATEGORY_LABELS[cat]}</strong>
+                  {PERSISTENCE_CATEGORY_DESCRIPTIONS[cat]}
+                </span>
               </div>
             );
           })}
@@ -90,30 +81,19 @@ export function MapLegend({ mode, filters, visibility }: { mode: MapMode; filter
       {mode === 'incident' && (
         <div className="space-y-1">
           <h4 className="mb-1 font-semibold text-slate-700">Incident view</h4>
-          {visibility.incidents && <p className="pb-1 text-slate-500">Numbered badges group nearby incidents. Zoom to separate.</p>}
+          {visibility.incidents && <p className="pb-1 text-slate-500">Numbered badges count mapped incidents in the visible area. Zoom in for individual records.</p>}
           {visibility.incidents && <div className="flex items-center gap-2">
             <span className="inline-block h-2.5 w-2.5 rounded-full border border-slate-500 bg-slate-400 opacity-60" />
             <span className="text-slate-600">Individual incident (colored by crime type)</span>
           </div>}
           {visibility.heatmap && <div className="flex items-center gap-2">
             <span className="inline-block h-2.5 w-2.5 rounded-sm bg-orange-300 opacity-70" />
-            <span className="text-slate-600">Heatmap = visual density, not DBSCAN</span>
+            <span className="text-slate-600">Heatmap shows visual density of mapped points</span>
           </div>}
+          <p className="pt-1 text-muted-ink">Municipality totals also include barangay-level and other approximate locations.</p>
         </div>
       )}
 
-      {chips.length > 0 && (
-        <div className="border-t border-slate-100 pt-2">
-          <h4 className="mb-1 font-semibold text-slate-700">Active filters</h4>
-          <div className="flex flex-wrap gap-1">
-            {chips.map((chip) => (
-              <span key={chip} className="rounded-full bg-slate-100 px-2 py-0.5 text-slate-600">
-                {chip}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

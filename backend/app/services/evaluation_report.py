@@ -176,7 +176,7 @@ def build_evaluation_workbook(predictions: str, reference: str, tests: str,
         sheet.page_setup.fitToHeight = 0
 
     summary.sheet_properties.tabColor = blue
-    add_title(summary, 'PPALMA Hotspot Evaluation', 8)
+    add_title(summary, 'Crimeheat Hotspot Evaluation', 8)
     summary.merge_cells('A3:H3')
     summary['A3'] = values['result_status']
     summary['A3'].fill = PatternFill('solid', fgColor=pale_amber if source == 'synthetic_demo' else pale_blue)

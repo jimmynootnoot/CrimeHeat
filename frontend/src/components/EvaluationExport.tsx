@@ -27,7 +27,7 @@ export function EvaluationExport() {
       const url = URL.createObjectURL(response.data);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'ppalma_evaluation_report.xlsx';
+      link.download = 'crimeheat_evaluation_report.xlsx';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
@@ -43,53 +43,53 @@ export function EvaluationExport() {
   }
 
   return (
-    <section className="bg-white rounded-lg shadow border border-slate-200 p-4 space-y-3">
-      <h2 className="font-semibold text-slate-900">Evaluation export (90% / 10%)</h2>
-      <p className="text-sm text-slate-600">
-        Algorithmic score = F1-Score against the reference. Precision and Recall are reported as supporting metrics.
-        Overall effectiveness = 90% algorithmic score + 10% functional pass rate.
-        Pass rate includes all supplied test cases; blocked and not-run cases do not count as passed.
+    <div className="space-y-3 border-t border-divider p-3 sm:p-4">
+      <p className="text-sm text-muted-ink">
+        Supply three evidence files to combine hotspot agreement and functional test results in one workbook.
+        The files define the evaluation scope.
       </p>
-      <p className="text-sm text-slate-600">
-        Upload CSV files with the headers below. Use 1 for hotspot and 0 for non-hotspot.
-        Prediction and reference files must have identical, unique unit IDs covering the complete
-        evaluation population. Test statuses: passed, failed, blocked, not_run.
-        These files define the evaluation scope independently of the incident filters above.
-      </p>
+      <details className="rounded-lg bg-workspace p-3 text-sm text-muted-ink">
+        <summary className="cursor-pointer font-semibold text-ink">CSV requirements and scoring</summary>
+        <p className="mt-2">Use 1 for hotspot and 0 for non-hotspot. The prediction and reference files need identical,
+          unique unit IDs covering the full evaluation population. Use passed, failed, blocked, or not_run for each test.</p>
+        <p className="mt-2">Overall effectiveness weights the F1 score at 90% and the functional pass rate at 10%.
+          Only passed tests count as passes. The workbook includes precision, recall, the confusion matrix, and source evidence.</p>
+      </details>
       {inputs.map(([key, label, headers]) => (
-        <label key={key} className="block text-sm text-slate-700">
-          {label} <span className="text-xs text-slate-500">({headers})</span>
+        <label key={key} className="block">
+          <span className="ui-label">{label} <span className="text-xs font-normal text-muted-ink">({headers})</span></span>
           <input type="file" accept=".csv,text/csv" disabled={busy}
             onChange={e => { setFiles(previous => ({ ...previous, [key]: e.target.files?.[0] })); setConfirmed(false); }}
-            className="block w-full mt-1 border rounded p-2 text-sm" />
+            className="ui-control" />
         </label>
       ))}
-      <label className="block text-sm">Reference source
-        <select value={source} onChange={e => { setSource(e.target.value); setConfirmed(false); }} className="block w-full border rounded p-2">
+      <label className="block">
+        <span className="ui-label">Reference source</span>
+        <select value={source} onChange={e => { setSource(e.target.value); setConfirmed(false); }} className="ui-control">
           <option value="expert_validated">Expert validated</option>
           <option value="authorized_pnp">Authorized PNP</option>
           <option value="synthetic_demo">Synthetic demonstration only</option>
         </select>
       </label>
-      <label className="block text-sm">Reference validator and evidence/source identifier
-        <input value={validator} onChange={e => { setValidator(e.target.value); setConfirmed(false); }} maxLength={500} className="block w-full border rounded p-2" />
+      <label className="block">
+        <span className="ui-label">Validator and evidence reference</span>
+        <input value={validator} onChange={e => { setValidator(e.target.value); setConfirmed(false); }} maxLength={500} className="ui-control" />
       </label>
-      <label className="block text-sm">Evaluation scope (dataset/run, period, area, and unit definition)
-        <textarea value={scope} onChange={e => { setScope(e.target.value); setConfirmed(false); }} maxLength={1000} className="block w-full border rounded p-2" />
+      <label className="block">
+        <span className="ui-label">Evaluation scope</span>
+        <textarea value={scope} onChange={e => { setScope(e.target.value); setConfirmed(false); }} maxLength={1000}
+          placeholder="Dataset or run, period, area, and what each unit represents" className="ui-control" />
       </label>
       <label className="flex gap-2 text-sm">
         <input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />
         I confirm these predictions and references cover the same complete population, the reference
         source is accurate, and all planned functional test cases are included.
       </label>
-      <p className="text-xs text-slate-500">The Excel workbook includes a presentation-ready summary, confusion matrix,
-        weighted score, provenance, and separate classification and functional-test evidence sheets. Undefined ratios use 0.
-        Reference validation is supplied by the evaluator, not independently certified by the system.</p>
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
-      <button onClick={download} disabled={busy || !confirmed || !validator.trim() || !scope.trim() || inputs.some(([key]) => !files[key])}
-        className="bg-slate-900 text-white rounded px-4 py-2 text-sm font-semibold disabled:opacity-50">
+      <button type="button" onClick={download} disabled={busy || !confirmed || !validator.trim() || !scope.trim() || inputs.some(([key]) => !files[key])}
+        className="ui-button ui-button-primary">
         {busy ? 'Exporting…' : 'Download evaluation workbook'}
       </button>
-    </section>
+    </div>
   );
 }

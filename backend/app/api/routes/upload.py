@@ -1,4 +1,5 @@
 import json
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -6,6 +7,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import PNP_PERSONNEL_OR_ADMIN, get_current_user, require_role
 from app.core.config import get_settings
@@ -39,6 +41,12 @@ class MappingRequest(BaseModel):
     mapping: dict[str, str]
 
 
+def _upload_limit_mb() -> float:
+    limit = get_settings().max_upload_size_mb
+    # Leave room for the multipart envelope within the default Vercel request limit.
+    return min(limit, 4.25) if os.getenv("VERCEL") else limit
+
+
 @router.get("/template")
 def download_template(_=Depends(get_current_user)):
     """Download the CSV import template with example rows."""
@@ -61,7 +69,7 @@ def import_schema(_=Depends(get_current_user)):
         "crime_types": INDEX_CRIME_TYPES,
         "municipalities": CANONICAL_MUNICIPALITIES,
         "accepted_extensions": list(ALLOWED_EXTENSIONS),
-        "max_upload_size_mb": get_settings().max_upload_size_mb,
+        "max_upload_size_mb": _upload_limit_mb(),
         "notes": [
             "Only the eight index crimes listed above are accepted; other offense "
             "types are rejected rather than grouped into an 'Other' category.",
@@ -96,7 +104,7 @@ def _split_issues(issues: list[dict]) -> tuple[list[dict], list[dict]]:
 
 
 @router.post("/preview")
-async def preview_upload(
+def preview_upload(
     request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
@@ -105,12 +113,11 @@ async def preview_upload(
     if not file.filename or not file.filename.lower().endswith(ALLOWED_EXTENSIONS):
         raise HTTPException(400, f"Unsupported file type. Accepted: {', '.join(ALLOWED_EXTENSIONS)}")
 
-    content = await file.read()
-
-    settings = get_settings()
-    max_bytes = int(settings.max_upload_size_mb * 1024 * 1024)
+    limit_mb = _upload_limit_mb()
+    max_bytes = int(limit_mb * 1024 * 1024)
+    content = file.file.read(max_bytes + 1)
     if len(content) > max_bytes:
-        raise HTTPException(400, f"File exceeds the {settings.max_upload_size_mb:.0f} MB upload limit.")
+        raise HTTPException(413, f"File exceeds the {limit_mb:g} MB upload limit.")
 
     try:
         df, parse_notes = parse_file(file.filename, content)
@@ -166,9 +173,11 @@ def validate_batch(
     db: Session = Depends(get_db),
     user: User = Depends(require_role(*PNP_PERSONNEL_OR_ADMIN)),
 ):
-    batch = db.query(ImportBatch).filter(ImportBatch.id == batch_id).first()
+    batch = db.query(ImportBatch).filter(ImportBatch.id == batch_id).with_for_update().first()
     if not batch:
         raise HTTPException(404, "Import batch not found")
+    if batch.status == "committed":
+        raise HTTPException(409, "This batch was already imported.")
 
     known_municipalities = {m.name for m in db.query(Municipality).all()}
     valid_rows, issues, standardizations = validate_rows(
@@ -235,11 +244,20 @@ def commit_batch(
     db: Session = Depends(get_db),
     user: User = Depends(require_role(*PNP_PERSONNEL_OR_ADMIN)),
 ):
-    batch = db.query(ImportBatch).filter(ImportBatch.id == batch_id).first()
+    batch = db.query(ImportBatch).filter(ImportBatch.id == batch_id).with_for_update().first()
     if not batch:
         raise HTTPException(404, "Import batch not found")
+    upload = db.query(DatasetUpload).filter(DatasetUpload.import_batch_id == batch_id).order_by(DatasetUpload.id.desc()).first()
     if batch.status == "committed":
-        raise HTTPException(400, "This batch has already been imported.")
+        if upload and upload.status == "committed":
+            return {
+                "imported_count": upload.imported_rows,
+                "skipped_existing": upload.valid_rows - upload.imported_rows,
+                "source": "official",
+            }
+        raise HTTPException(409, "This batch was already imported.")
+    if batch.status != "validated" or batch.column_mapping != body.mapping or upload is None:
+        raise HTTPException(409, "Review and validate the current column mapping before importing.")
 
     known_municipalities = {m.name for m in db.query(Municipality).all()}
     valid_rows, issues, standardizations = validate_rows(
@@ -248,25 +266,31 @@ def commit_batch(
     if not valid_rows:
         raise HTTPException(400, "No valid rows to import.")
 
-    inserted, skipped = commit_rows(db, valid_rows, source="official")
-
-    batch.status = "committed"
-    db.commit()
-
-    audit_service.record(
-        db,
-        audit_service.DATASET_IMPORTED,
-        user=user,
-        entity_type="import_batch",
-        entity_id=batch.id,
-        details={
-            "imported": inserted,
-            "skipped_existing": skipped,
-            "source": "official",
-            "standardized": len(standardizations),
-        },
-        request=request,
-    )
+    try:
+        inserted, skipped = commit_rows(db, valid_rows, source="official")
+        batch.status = "committed"
+        upload.status = "committed"
+        upload.valid_rows = len(valid_rows)
+        upload.imported_rows = inserted
+        audit_service.record(
+            db,
+            audit_service.DATASET_IMPORTED,
+            user=user,
+            entity_type="import_batch",
+            entity_id=batch.id,
+            details={
+                "imported": inserted,
+                "skipped_existing": skipped,
+                "source": "official",
+                "standardized": len(standardizations),
+            },
+            request=request,
+            commit=False,
+        )
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "The import conflicted with stored records. Review the batch and try again.") from exc
 
     return {
         "imported_count": inserted,

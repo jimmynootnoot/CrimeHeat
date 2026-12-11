@@ -1,48 +1,73 @@
 import { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { deleteIncident, fetchIncidents } from '../api/endpoints';
 import { useAuth } from '../context/AuthContext';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
-import { CRIME_TYPES, PPALMA_MUNICIPALITIES, type Incident, type IncidentFilters } from '../types';
+import type { Incident } from '../types';
 import { ConfirmDialog } from '../components/ui/ConfirmDialog';
 import { EmptyState } from '../components/ui/EmptyState';
 import { ErrorState } from '../components/ui/ErrorState';
 import { SkeletonTableRows } from '../components/ui/Skeleton';
+import { PageHeader } from '../components/ui/PageHeader';
+import { IncidentScopeFields } from '../components/ui/IncidentScopeFields';
+import { ScopeSummary } from '../components/ui/ScopeSummary';
+import { useIncidentScope } from '../hooks/useIncidentScope';
 import { formatIncidentDate } from '../utils/incidentDate';
+import { incidentScopeSearch, mapScopePath } from '../utils/incidentScope';
 
 const PAGE_SIZE = 25;
 
 type SortKey = 'incident_date' | 'crime_type' | 'municipality' | 'barangay';
 
+const SORT_COLUMNS: { key: SortKey; label: string }[] = [
+  { key: 'crime_type', label: 'Crime type' },
+  { key: 'incident_date', label: 'Date' },
+  { key: 'municipality', label: 'Municipality' },
+  { key: 'barangay', label: 'Barangay' },
+];
+
+const PRECISION_LABELS: Record<string, string> = {
+  exact: 'Exact',
+  approximate: 'Approximate',
+  barangay_level: 'Barangay level',
+};
+
 export function RecordsPage() {
   const { isAdmin } = useAuth();
   const [items, setItems] = useState<Incident[]>([]);
   const [total, setTotal] = useState(0);
-  const [page, setPage] = useState(1);
-  const [filters, setFilters] = useState<IncidentFilters>({});
+  const [filters, setFilters] = useIncidentScope();
   const [searchText, setSearchText] = useState('');
   const debouncedSearch = useDebouncedValue(searchText, 300);
+  const pageScope = JSON.stringify([filters, debouncedSearch]);
+  const [pagination, setPagination] = useState({ scope: pageScope, page: 1 });
+  const page = pagination.scope === pageScope ? pagination.page : 1;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
   const [sortKey, setSortKey] = useState<SortKey>('incident_date');
   const [sortAsc, setSortAsc] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<number | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
-  function load() {
-    setLoading(true);
-    setError(false);
-    fetchIncidents({ ...filters, q: debouncedSearch || undefined, page, page_size: PAGE_SIZE })
-      .then((res) => {
-        setItems(res.items);
-        setTotal(res.total);
-      })
-      .catch(() => setError(true))
-      .finally(() => setLoading(false));
-  }
+  const [revision, setRevision] = useState(0);
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, filters, debouncedSearch]);
+    const controller = new AbortController();
+    setLoading(true);
+    setError(false);
+    fetchIncidents({ ...filters, q: debouncedSearch || undefined, page, page_size: PAGE_SIZE }, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setItems(res.items);
+        setTotal(res.total);
+        const lastPage = Math.max(1, Math.ceil(res.total / PAGE_SIZE));
+        if (page > lastPage) setPagination({ scope: pageScope, page: lastPage });
+      })
+      .catch(() => { if (!controller.signal.aborted) setError(true); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [page, filters, debouncedSearch, revision, pageScope]);
 
   const sortedItems = useMemo(() => {
     const copy = [...items];
@@ -65,28 +90,49 @@ export function RecordsPage() {
   }
 
   async function confirmDelete() {
-    if (pendingDeleteId === null) return;
-    await deleteIncident(pendingDeleteId);
-    setPendingDeleteId(null);
-    load();
+    if (pendingDeleteId === null || deleting) return;
+    setDeleteError('');
+    setDeleting(true);
+    try {
+      await deleteIncident(pendingDeleteId);
+      setPendingDeleteId(null);
+      setRevision((value) => value + 1);
+    } catch {
+      setDeleteError('Could not delete this record. Try again.');
+    } finally {
+      setDeleting(false);
+    }
   }
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
   function sortIndicator(key: SortKey) {
     if (key !== sortKey) return null;
-    return <span className="ml-1 text-slate-400">{sortAsc ? '▲' : '▼'}</span>;
+    return <span aria-hidden="true" className="ml-1 text-accent">{sortAsc ? '▲' : '▼'}</span>;
   }
 
   return (
-    <div className="h-full space-y-4 overflow-y-auto bg-slate-50 p-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Crime Records</h1>
-        <p className="text-sm text-slate-500">
-          {total} records. Victim and suspect identities are never stored or displayed.
+    <div className="ui-page">
+      <PageHeader title="Crime records" description="Browse reported incidents and check reporting dates and location precision."
+        actions={<>
+          <Link to={mapScopePath(filters)} className="ui-button">Open on map</Link>
+          <Link to={`/reports${incidentScopeSearch(filters)}`} className="ui-button ui-button-primary">Prepare report</Link>
+        </>} />
+      <section className="ui-panel space-y-3 p-4 sm:p-5" aria-label="Record filters">
+        <IncidentScopeFields scope={filters} onChange={setFilters} />
+        <label className="block max-w-sm">
+          <span className="ui-label">Search records</span>
+          <input type="search" placeholder="Incident ID, barangay, or location" value={searchText}
+            onChange={(e) => setSearchText(e.target.value)} className="ui-control" />
+        </label>
+        <ScopeSummary scope={filters} />
+      </section>
+      <div className="space-y-1">
+        <p role="status" className="text-sm font-semibold text-ink">
+          {loading ? 'Loading records…' : error ? '' : `${total.toLocaleString()} matching records`}
         </p>
         {items.some((i) => i.date_precision === 'year_only') && (
-          <p className="mt-1 text-xs text-slate-500">
+          <p className="text-xs text-muted-ink">
             Rows marked <span className="rounded bg-slate-100 px-1 font-medium">year only</span>{' '}
             came from a source that supplied the year but no incident date. They are counted in
             year-based analysis; their day and month are unknown.
@@ -94,91 +140,33 @@ export function RecordsPage() {
         )}
       </div>
 
-      <div className="flex flex-wrap gap-3">
-        <input
-          type="text"
-          placeholder="Search incident ID, barangay, location…"
-          value={searchText}
-          onChange={(e) => {
-            setPage(1);
-            setSearchText(e.target.value);
-          }}
-          className="min-w-[16rem] rounded border border-slate-300 px-3 py-1.5 text-sm"
-        />
-        <select
-          className="rounded border border-slate-300 px-2 py-1.5 text-sm"
-          value={filters.municipality ?? ''}
-          onChange={(e) => {
-            setPage(1);
-            setFilters((f) => ({ ...f, municipality: e.target.value || undefined }));
-          }}
-        >
-          <option value="">All municipalities</option>
-          {PPALMA_MUNICIPALITIES.map((m) => (
-            <option key={m} value={m}>
-              {m}
-            </option>
-          ))}
-        </select>
-        <select
-          className="rounded border border-slate-300 px-2 py-1.5 text-sm"
-          value={filters.crime_type ?? ''}
-          onChange={(e) => {
-            setPage(1);
-            setFilters((f) => ({ ...f, crime_type: e.target.value || undefined }));
-          }}
-        >
-          <option value="">All crime types</option>
-          {CRIME_TYPES.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
-      </div>
-
       {error ? (
-        <ErrorState message="Could not load records." onRetry={load} />
+        <ErrorState message="Could not load records." onRetry={() => setRevision((value) => value + 1)} />
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-          <table className="min-w-full text-sm">
-            <thead className="sticky top-0 z-10 bg-slate-100 text-left text-slate-600">
+        <div className="ui-panel overflow-x-auto" tabIndex={0} role="region" aria-label="Incident records table">
+          <table className="min-w-full text-sm" aria-busy={loading}>
+            <caption className="sr-only">Incident records. Column sorting applies to the current page.</caption>
+            <thead className="bg-workspace text-left text-ink">
               <tr>
-                <th className="px-3 py-2">Incident ID</th>
-                <th
-                  className="cursor-pointer select-none px-3 py-2"
-                  onClick={() => toggleSort('crime_type')}
-                >
-                  Crime type{sortIndicator('crime_type')}
-                </th>
-                <th
-                  className="cursor-pointer select-none px-3 py-2"
-                  onClick={() => toggleSort('incident_date')}
-                >
-                  Date{sortIndicator('incident_date')}
-                </th>
-                <th
-                  className="cursor-pointer select-none px-3 py-2"
-                  onClick={() => toggleSort('municipality')}
-                >
-                  Municipality{sortIndicator('municipality')}
-                </th>
-                <th
-                  className="cursor-pointer select-none px-3 py-2"
-                  onClick={() => toggleSort('barangay')}
-                >
-                  Barangay{sortIndicator('barangay')}
-                </th>
-                <th className="px-3 py-2">Source</th>
-                <th className="px-3 py-2"></th>
+                <th scope="col" className="whitespace-nowrap px-3 py-3">Incident ID</th>
+                {SORT_COLUMNS.map(({ key, label }) => (
+                  <th key={key} scope="col" className="px-2"
+                    aria-sort={sortKey === key ? (sortAsc ? 'ascending' : 'descending') : undefined}>
+                    <button type="button" className="rounded px-1 py-3 text-left whitespace-nowrap hover:text-accent"
+                      onClick={() => toggleSort(key)}>{label}{sortIndicator(key)}</button>
+                  </th>
+                ))}
+                <th scope="col" className="whitespace-nowrap px-3 py-3">Location precision</th>
+                <th scope="col" className="px-3 py-3">Source</th>
+                {isAdmin && <th scope="col" className="px-3 py-3"><span className="sr-only">Actions</span></th>}
               </tr>
             </thead>
             <tbody>
-              {loading && <SkeletonTableRows rows={8} cols={7} />}
+              {loading && <SkeletonTableRows rows={8} cols={isAdmin ? 8 : 7} />}
               {!loading &&
                 sortedItems.map((i) => (
-                  <tr key={i.id} className="border-t border-slate-100">
-                    <td className="px-3 py-2 font-mono text-xs">{i.incident_id}</td>
+                  <tr key={i.id} className="border-t border-divider/70 hover:bg-workspace">
+                    <th scope="row" className="px-3 py-3 text-left font-mono text-xs font-medium">{i.incident_id}</th>
                     <td className="px-3 py-2">{i.crime_type}</td>
                     <td className="px-3 py-2">
                       {(() => {
@@ -198,6 +186,9 @@ export function RecordsPage() {
                     <td className="px-3 py-2">{i.municipality}</td>
                     <td className="px-3 py-2">{i.barangay}</td>
                     <td className="px-3 py-2">
+                      <span className="ui-chip whitespace-nowrap">{PRECISION_LABELS[i.coordinate_precision ?? ''] ?? 'Unspecified'}</span>
+                    </td>
+                    <td className="px-3 py-2">
                       <span
                         className={`rounded px-2 py-0.5 text-xs font-medium ${
                           i.source === 'official'
@@ -205,19 +196,19 @@ export function RecordsPage() {
                             : 'bg-amber-100 text-amber-800'
                         }`}
                       >
-                        {i.source}
+                        {i.source === 'official' ? 'Official PNP' : i.source}
                       </span>
                     </td>
-                    <td className="px-3 py-2 text-right">
-                      {isAdmin && (
+                    {isAdmin && <td className="px-3 py-2 text-right">
                         <button
-                          onClick={() => setPendingDeleteId(i.id)}
+                          type="button"
+                          onClick={() => { setDeleteError(''); setPendingDeleteId(i.id); }}
+                          aria-label={`Delete incident ${i.incident_id}`}
                           className="text-xs text-red-600 hover:underline"
                         >
                           Delete
                         </button>
-                      )}
-                    </td>
+                    </td>}
                   </tr>
                 ))}
             </tbody>
@@ -228,33 +219,35 @@ export function RecordsPage() {
         </div>
       )}
 
-      <div className="flex items-center justify-between text-sm text-slate-600">
+      {!error && <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-muted-ink">
         <span>
           Page {page} of {totalPages}
         </span>
         <div className="flex gap-2">
           <button
-            disabled={page <= 1}
-            onClick={() => setPage((p) => p - 1)}
-            className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40"
+            disabled={loading || page <= 1}
+            onClick={() => setPagination({ scope: pageScope, page: page - 1 })}
+            className="ui-button"
           >
             Previous
           </button>
           <button
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => p + 1)}
-            className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40"
+            disabled={loading || page >= totalPages}
+            onClick={() => setPagination({ scope: pageScope, page: page + 1 })}
+            className="ui-button"
           >
             Next
           </button>
         </div>
-      </div>
+      </div>}
 
       <ConfirmDialog
         open={pendingDeleteId !== null}
         title="Delete this incident record?"
         description="This permanently removes the record. This action cannot be undone."
         confirmLabel="Delete"
+        busy={deleting}
+        error={deleteError}
         onConfirm={confirmDelete}
         onCancel={() => setPendingDeleteId(null)}
       />

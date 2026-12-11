@@ -6,17 +6,28 @@ import type {
   MunicipalityStats,
 } from '../types';
 import type { UserRole } from '../types';
-import type { FeatureCollection } from 'geojson';
+import type { FeatureCollection, MultiPolygon, Polygon } from 'geojson';
+import { canonicalMunicipality, MUNICIPALITY_LIST } from '../lib/taxonomy';
 
 export type MetaFeatureCollection = FeatureCollection & { metadata?: AnalysisMetadata };
 
-export async function fetchMunicipalityBoundaries(): Promise<FeatureCollection> {
+export async function fetchMunicipalityBoundaries(): Promise<FeatureCollection<Polygon | MultiPolygon>> {
   const res = await fetch('/data/ppalma_municipalities.geojson');
-  return res.json();
+  if (!res.ok) throw new Error('Could not load PPALMA boundaries.');
+  const data: FeatureCollection = await res.json();
+  const features = data.features.flatMap((feature) => {
+    const name = canonicalMunicipality(feature.properties?.adm3_en);
+    if (!name || (feature.geometry?.type !== 'Polygon' && feature.geometry?.type !== 'MultiPolygon')) return [];
+    return [{ ...feature, geometry: feature.geometry, properties: { ...feature.properties, name } }];
+  });
+  if (new Set(features.map((feature) => feature.properties.name)).size !== MUNICIPALITY_LIST.length) {
+    throw new Error('The PPALMA boundary file is incomplete.');
+  }
+  return { type: 'FeatureCollection', features };
 }
 
-export async function fetchMunicipalityStats(municipalityName: string): Promise<MunicipalityStats> {
-  const res = await apiClient.get(`/api/municipalities/${encodeURIComponent(municipalityName)}/stats`);
+export async function fetchMunicipalityStats(municipalityName: string, signal?: AbortSignal): Promise<MunicipalityStats> {
+  const res = await apiClient.get(`/api/municipalities/${encodeURIComponent(municipalityName)}/stats`, { signal });
   return res.data;
 }
 
@@ -30,6 +41,21 @@ export async function fetchIncidents(
   signal?: AbortSignal
 ): Promise<{ items: Incident[]; total: number }> {
   const res = await apiClient.get('/api/incidents', { params: filters, signal });
+  return res.data;
+}
+
+export interface IncidentCountBin {
+  municipality: string;
+  latitude: number;
+  longitude: number;
+  count: number;
+}
+
+export async function fetchMapIncidents(
+  filters: IncidentFilters & { west: number; south: number; east: number; north: number; zoom: number },
+  signal?: AbortSignal,
+): Promise<{ items: Incident[]; bins: IncidentCountBin[]; point_count: number }> {
+  const res = await apiClient.get('/api/incidents/map', { params: filters, signal });
   return res.data;
 }
 
@@ -133,11 +159,17 @@ const TARGET_FIELDS = [
 export type TargetField = (typeof TARGET_FIELDS)[number];
 export { TARGET_FIELDS };
 
-export async function uploadPreview(file: File): Promise<UploadPreview> {
+export async function fetchUploadLimit(signal?: AbortSignal): Promise<number> {
+  const response = await apiClient.get<{ max_upload_size_mb: number }>('/api/upload/schema', { signal });
+  return response.data.max_upload_size_mb;
+}
+
+export async function uploadPreview(file: File, onProgress?: (fraction: number) => void): Promise<UploadPreview> {
   const form = new FormData();
   form.append('file', file);
   const res = await apiClient.post('/api/upload/preview', form, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    onUploadProgress: ({ loaded, total }) => { if (total) onProgress?.(loaded / total); },
   });
   return res.data;
 }
@@ -207,7 +239,7 @@ export async function downloadCsvReport(filters: IncidentFilters): Promise<void>
   const url = URL.createObjectURL(res.data);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'ppalma_incident_report.csv';
+  a.download = 'crimeheat_incident_report.csv';
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -283,13 +315,37 @@ export async function createUserAccount(payload: {
   return res.data;
 }
 
-export async function openHtmlReport(filters: IncidentFilters): Promise<void> {
-  const res = await apiClient.get('/api/reports', {
+export async function fetchPrintableReport(filters: IncidentFilters): Promise<string> {
+  const res = await apiClient.get<string>('/api/reports', {
     params: { ...filters, format: 'html' },
     responseType: 'text',
   });
-  const blob = new Blob([res.data as unknown as string], { type: 'text/html' });
-  const url = URL.createObjectURL(blob);
-  window.open(url, '_blank');
-  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+  return res.data;
+}
+
+export interface LocationSensitivityResult {
+  input_fingerprint: string;
+  incident_count: number;
+  eligible_for_masking: number;
+  masked_count: number;
+  mask_percent: number;
+  seed: number;
+  eps_km: number;
+  min_samples: number;
+  baseline_cluster_count: number;
+  scenario_cluster_count: number;
+  baseline_noise_count: number;
+  scenario_noise_count: number;
+  cluster_membership_changes: number;
+}
+
+export async function runLocationSensitivity(
+  filters: Pick<IncidentFilters, 'municipality' | 'barangay' | 'crime_type' | 'year'>,
+  maskPercent: number,
+  seed: number,
+): Promise<LocationSensitivityResult> {
+  const response = await apiClient.post<LocationSensitivityResult>('/api/reports/location-sensitivity', {
+    ...filters, mask_percent: maskPercent, seed,
+  });
+  return response.data;
 }

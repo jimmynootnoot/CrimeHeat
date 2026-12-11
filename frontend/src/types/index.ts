@@ -84,6 +84,7 @@ export interface PersistenceFeatureProperties {
   period_count: number;
   persistence_score: number;
   total_periods_analyzed: number;
+  observed_years?: number[];
   first_year: number | null;
   latest_year: number | null;
   crime_type: string | null;
@@ -100,6 +101,8 @@ export interface AnalysisMetadata {
   match_distance_km?: number;
   persistence_score_threshold?: number;
   incidents_analyzed?: number;
+  incidents_excluded?: number;
+  observed_years?: number[];
   cluster_count?: number;
   core_point_count?: number;
   border_point_count?: number;

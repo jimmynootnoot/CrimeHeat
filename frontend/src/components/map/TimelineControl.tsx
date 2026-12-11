@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { MapMode } from '../../types';
 
 const PLAY_INTERVAL_MS = 1400;
 
@@ -6,10 +7,12 @@ export function TimelineControl({
   years,
   value,
   onChange,
+  mode,
 }: {
   years: number[];
   value: number | 'all';
-  onChange: (value: number | 'all') => void;
+  onChange: (value: number | 'all', automatic?: boolean) => void;
+  mode: MapMode;
 }) {
   const [playing, setPlaying] = useState(false);
   // Interval callbacks close over stale props otherwise — keep the latest
@@ -25,7 +28,7 @@ export function TimelineControl({
       const current = valueRef.current;
       const idx = current === 'all' ? -1 : years.indexOf(current as number);
       const nextIdx = (idx + 1) % years.length;
-      onChangeRef.current(years[nextIdx]);
+      onChangeRef.current(years[nextIdx], true);
     }, PLAY_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [playing, years]);
@@ -42,11 +45,11 @@ export function TimelineControl({
   }
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-3 shadow">
+    <div className="ui-panel p-3">
       <div className="mb-2 flex items-center justify-between">
         <h4 className="text-xs font-semibold text-slate-700">Timeline</h4>
         <button
-          onClick={() => onChange('all')}
+          onClick={() => { setPlaying(false); onChange('all'); }}
           className={`rounded px-2 py-0.5 text-xs font-medium ${
             value === 'all' ? 'bg-slate-900 text-white' : 'text-slate-500 hover:bg-slate-100'
           }`}
@@ -82,6 +85,8 @@ export function TimelineControl({
 
         <input
           type="range"
+          aria-label="Reporting year"
+          aria-valuetext={value === 'all' ? 'All years' : String(value)}
           min={0}
           max={years.length - 1}
           step={1}
@@ -100,11 +105,11 @@ export function TimelineControl({
       {/* Be explicit about what "All years" does: it is a pooled overview, not
           a per-period result. Selecting a single year is what gives the
           period-by-period clustering the study reports on. */}
-      <p className="mt-2 text-[11px] leading-snug text-slate-500">
+      {mode === 'cluster' && <p className="mt-2 text-xs leading-snug text-muted-ink">
         {value === 'all'
           ? 'All years pools every period into one run. Pick a year to cluster that period on its own.'
           : `Clustering ${value} on its own, separately from the other periods.`}
-      </p>
+      </p>}
     </div>
   );
 }

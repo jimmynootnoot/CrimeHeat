@@ -1,107 +1,163 @@
-import { useEffect, useState } from 'react';
+﻿import { useEffect, useState } from 'react';
 import { useMap } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet.markercluster';
-import { fetchIncidents } from '../../api/endpoints';
+import { fetchMapIncidents, type IncidentCountBin } from '../../api/endpoints';
 import type { Incident, MapFilterState } from '../../types';
 import { locationIcon } from './locationIcon';
 import { formatIncidentDate } from '../../utils/incidentDate';
 
+export type HeatPoint = [latitude: number, longitude: number, weight: number];
+
 const CRIME_COLORS: Record<string, string> = {
-  Theft: '#f59e0b',
-  Robbery: '#ef4444',
-  'Physical Injury': '#dc2626',
+  Murder: '#6b21a8',
   Homicide: '#7f1d1d',
+  'Physical Injury': '#dc2626',
   Rape: '#be185d',
-  'Illegal Drugs': '#7c3aed',
+  Robbery: '#ea580c',
+  Theft: '#d97706',
   Carnapping: '#0ea5e9',
-  'Estafa/Fraud': '#059669',
-  'Malicious Mischief': '#65a30d',
-  'Other Crimes': '#64748b',
+  'Cattle Rustling': '#047857',
 };
 
-function dotIcon(color: string) {
-  return L.divIcon({
-    className: '',
-    html: `<span style="display:block;width:9px;height:9px;border-radius:50%;background:${color};opacity:0.65;border:1px solid rgba(30,41,59,0.5)"></span>`,
-    iconSize: [9, 9],
-    iconAnchor: [4.5, 4.5],
-  });
+function incidentPopup(incident: Incident) {
+  const content = document.createElement('div');
+  const title = document.createElement('strong');
+  const date = formatIncidentDate(incident);
+  title.textContent = incident.crime_type;
+  content.append(title);
+  const lines = [
+    date.approximate ? `${date.label} (year only)` : [date.label, incident.incident_time].filter(Boolean).join(' '),
+    [incident.barangay, incident.municipality].filter(Boolean).join(', '),
+    incident.general_location,
+    incident.incident_id,
+  ];
+  for (const line of lines) {
+    if (!line) continue;
+    const row = document.createElement('div');
+    row.textContent = line;
+    content.append(row);
+  }
+  return content;
 }
 
-/** Display-only clustering at low zoom via leaflet.markercluster — this is a
- * rendering aid for readability, NOT a DBSCAN result. */
 export function IncidentLayer({
   filters,
   onIncidentsLoaded,
-  showMarkers = true,
+  onLoadingChange,
+  onError,
+  showMarkers,
 }: {
   filters: MapFilterState;
-  onIncidentsLoaded?: (incidents: Incident[]) => void;
-  showMarkers?: boolean;
+  onIncidentsLoaded: (points: HeatPoint[]) => void;
+  onLoadingChange?: (loading: boolean) => void;
+  onError?: (error: string | null) => void;
+  showMarkers: boolean;
 }) {
   const map = useMap();
-  const [incidents, setIncidents] = useState<Incident[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState<{ items: Incident[]; bins: IncidentCountBin[] } | null>(null);
+  const { municipality, barangay, crime_type, year } = filters;
 
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
-    fetchIncidents(
-      {
-        municipality: filters.municipality || undefined,
-        barangay: filters.barangay || undefined,
-        crime_type: filters.crime_type || undefined,
-        year: filters.year === 'all' ? undefined : filters.year,
-        page_size: 2000,
-      },
-      controller.signal
-    )
-      .then((res) => {
-        setIncidents(res.items);
-        onIncidentsLoaded?.(res.items);
-      })
-      .catch((err) => {
-        if (err.name !== 'CanceledError' && err.name !== 'AbortError') {
-          console.error('Failed to load incidents:', err);
+    let request: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    let lastViewport = '';
+
+    function load() {
+      const bounds = map.getBounds();
+      const viewport = {
+        west: Math.max(-180, bounds.getWest()),
+        south: Math.max(-90, bounds.getSouth()),
+        east: Math.min(180, bounds.getEast()),
+        north: Math.min(90, bounds.getNorth()),
+        zoom: Math.floor(map.getZoom()),
+      };
+      const key = JSON.stringify(viewport);
+      if (key === lastViewport || viewport.east <= viewport.west || viewport.north <= viewport.south) return;
+      lastViewport = key;
+      request?.abort();
+      const controller = new AbortController();
+      request = controller;
+      onLoadingChange?.(true);
+      onError?.(null);
+      fetchMapIncidents({
+        ...viewport,
+        municipality: municipality || undefined,
+        barangay: barangay || undefined,
+        crime_type: crime_type || undefined,
+        year: year === 'all' ? undefined : year,
+      }, controller.signal).then((response) => {
+        if (controller.signal.aborted) return;
+        setResult(response);
+        const points: HeatPoint[] = response.items.map((item) => [item.latitude, item.longitude, 1]);
+        for (const bin of response.bins) points.push([bin.latitude, bin.longitude, bin.count]);
+        onIncidentsLoaded(points);
+      }).catch(() => {
+        if (!controller.signal.aborted) {
+          lastViewport = '';
+          onError?.('Could not load incidents for the visible area.');
         }
-      })
-      .finally(() => setLoading(false));
-    return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.municipality, filters.barangay, filters.crime_type, filters.year]);
+      }).finally(() => {
+        if (!controller.signal.aborted) onLoadingChange?.(false);
+      });
+    }
+
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(load, 100);
+    }
+
+    schedule();
+    map.on('moveend', schedule);
+    return () => {
+      clearTimeout(timer);
+      request?.abort();
+      map.off('moveend', schedule);
+    };
+  }, [map, municipality, barangay, crime_type, year, onIncidentsLoaded, onLoadingChange, onError]);
 
   useEffect(() => {
-    if (loading || !showMarkers) return;
+    if (!result || !showMarkers) return;
     const group = L.markerClusterGroup({
-      maxClusterRadius: 48,
-      disableClusteringAtZoom: 15,
+      maxClusterRadius: 38,
+      disableClusteringAtZoom: 16,
       showCoverageOnHover: false,
-      iconCreateFunction: (cluster) => locationIcon(
-        String(cluster.getChildCount()), '#475569', `${cluster.getChildCount()} nearby incidents. Zoom in to explore.`
-      ),
+      iconCreateFunction: (cluster) =>
+        locationIcon(String(cluster.getChildCount()), '#475569', `${cluster.getChildCount()} nearby incidents`, 30),
     });
-
-    incidents.forEach((incident) => {
-      const marker = L.marker([incident.latitude, incident.longitude], {
-        icon: dotIcon(CRIME_COLORS[incident.crime_type] ?? '#64748b'),
+    const bins = L.layerGroup();
+    for (const bin of result.bins) {
+      const label = `${bin.municipality} · ${bin.count} mapped incidents`;
+      const marker = L.marker([bin.latitude, bin.longitude], {
+        icon: locationIcon(String(bin.count), '#334155', label, 30),
+        title: label,
+        alt: label,
       });
-      const shownDate = formatIncidentDate(incident);
-      marker.bindPopup(
-        `<div style="font-size:13px"><b>${incident.crime_type}</b><br/>${shownDate.label}${
-          shownDate.approximate ? ' <span style="color:#94a3b8">(year only)</span>' : ''
-        } ${incident.incident_time ?? ''}<br/>${incident.barangay}, ${incident.municipality}<br/>` +
-          (incident.general_location ? `<span style="color:#64748b">${incident.general_location}</span><br/>` : '') +
-          `<span style="color:#64748b;font-size:11px">${incident.incident_id}</span></div>`
-      );
+      marker.on('click', () => map.setView(marker.getLatLng(), Math.min(map.getZoom() + 2, map.getMaxZoom())));
+      bins.addLayer(marker);
+    }
+    for (const incident of result.items) {
+      const color = CRIME_COLORS[incident.crime_type] ?? '#64748b';
+      const marker = L.marker([incident.latitude, incident.longitude], {
+        title: incident.crime_type,
+        alt: incident.crime_type,
+        icon: L.divIcon({
+          className: '',
+          html: `<span style="display:block;width:10px;height:10px;background:${color};border-radius:50%;border:1px solid white"></span>`,
+          iconSize: [10, 10],
+          iconAnchor: [5, 5],
+        }),
+      });
+      marker.bindPopup(() => incidentPopup(incident));
       group.addLayer(marker);
-    });
-
+    }
     group.addTo(map);
+    bins.addTo(map);
     return () => {
       map.removeLayer(group);
+      map.removeLayer(bins);
     };
-  }, [map, incidents, loading, showMarkers]);
+  }, [map, result, showMarkers]);
 
   return null;
 }

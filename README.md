@@ -1,9 +1,20 @@
-# PPALMA Crime Mapping Tool
+# Crimeheat
 
 A spatio-temporal crime hotspot analysis tool for six municipalities in North
 Cotabato — **P**ikit, **P**igcawayan, **A**lamada, **L**ibungan, **M**idsayap,
 **A**leosan ("PPALMA"). Built with DBSCAN clustering and cross-year cluster
 matching ("persistence") to surface where reported incidents recur.
+
+The map follows the six municipal boundaries and keeps the area outside them
+blank. **Incidents** shows point-grade locations in the visible area as count
+badges or individual records, depending on zoom and density. Municipality
+totals include approximate locations. **Hotspots** and **Recurring hotspots**
+use point-grade coordinates within the reported municipality. The map links
+to matching record filters and exports and offers a two-year comparison of
+reported incident counts.
+
+The [improvement roadmap](docs/improvement-roadmap.md) covers versioned
+analysis runs, additional boundary references, and evaluation.
 
 ## Data
 
@@ -29,16 +40,10 @@ required anywhere in the stack.
 
 ### Internet access
 
-The backend, database, and API all run entirely on localhost and need no
-internet access. **The one exception is the Leaflet basemap tiles**: by
-default the map fetches OpenStreetMap tile images
-(`tile.openstreetmap.org`) live over the internet on every pan/zoom, the same
-way any Leaflet/Mapbox/Google-Maps-style web map does. If you need to demo or
-develop fully offline, you would need to either self-host an OSM tile cache
-(e.g. via `mbtiles`/`tileserver-gl`) or swap in a local raster tile source —
-this is not currently wired up. The municipality boundary GeoJSON, incident
-data, clustering, and persistence analysis are all computed locally and need
-no internet access.
+With the backend and database running locally, the map can show study boundaries
+and incident overlays with a neutral background when the OpenStreetMap basemap
+is unavailable. An offline basemap would need a self-hosted or otherwise
+offline-licensed source. [OpenStreetMap tile policy](https://operations.osmfoundation.org/policies/tiles/)
 
 ## Study area boundary data provenance
 
@@ -165,26 +170,19 @@ classified into four categories, compared against `PERSISTENCE_SCORE_THRESHOLD`:
 |---|---|
 | **Temporary** | Appears in exactly 1 period. |
 | **Intermittent** | Appears in 2+ periods, score below threshold. |
-| **Historical persistent** | Score ≥ threshold, but **not** present in the most recent analyzed period — it recurred strongly, then stopped. |
-| **Active persistent** | Score ≥ threshold **and** present in the most recent analyzed period — the strongest "still active" signal. |
+| **Historical persistent** | Appears in 2+ years, meets the score threshold, and was last detected before the latest observed year. |
+| **Active persistent** | Appears in 2+ years, meets the score threshold, and was detected in the latest observed year. |
 
 "Historical persistent" is intentionally distinct from "temporary": a chain
 present in 4 of 5 years and then absent is a materially different signal than
 one that appeared exactly once, even though neither is present in the latest
 period.
 
-**Known limitation:** chain matching across years is centroid-distance only
-(a greedy nearest-match within `PERSISTENCE_MATCH_DISTANCE_KM` of the chain's
-most recent centroid). It does not consider cluster shape or overlap, so two
-spatially adjacent but genuinely distinct hotspots that fall within the match
-distance of each other in different years could be merged into one chain, and
-a hotspot that drifts further than the match distance between consecutive
-years will be split into two separate chains. A more precise future version
-would match on convex-hull polygon overlap (IoU) instead of centroid
-distance — this is deferred until the official PNP dataset's real spatial
-density is known, since a polygon-overlap threshold needs real data to
-calibrate against. See `backend/app/services/persistence_service.py` for the
-full implementation and this same note in code.
+The matcher assigns at most one cluster per year to a chain, prioritizing
+shorter centroid distances within `PERSISTENCE_MATCH_DISTANCE_KM`. Adjacent
+hotspots can still be linked across years if their centroids are close. Years
+without reports in the selected scope have unknown coverage. Polygon overlap
+and a fuller coverage model can be evaluated against reviewed examples.
 
 Note also that a single-year DBSCAN cluster instance (Cluster View) and its
 multi-year persistence chain (Persistence View) are reported through separate,
@@ -218,9 +216,9 @@ PNP Personnel. JWTs expire after `JWT_EXPIRE_MINUTES` (default 12 hours).
   neither is DBSCAN output, and both are labeled as such in the map legend.
 - Victim/suspect identities are never stored or displayed; the incident schema
   has no such fields.
-- Records placed at a barangay centroid (because exact coordinates were not
-  released) are labeled `barangay_level` precision — their cluster placement is
-  approximate to the barangay, not the exact incident location.
+- Records placed at a barangay centroid retain `barangay_level` precision.
+  They contribute to municipal totals. Point analysis excludes those records
+  and coordinates outside the reported municipality.
 
 ## What the importer organizes
 

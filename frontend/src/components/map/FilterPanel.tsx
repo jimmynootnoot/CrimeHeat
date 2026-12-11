@@ -49,10 +49,12 @@ export function FilterPanel({
   }
 
   return (
-    <div className="w-64 rounded-lg border border-slate-200 bg-white shadow">
+    <div className="ui-panel">
       <button
         onClick={() => setCollapsed((c) => !c)}
-        className="flex w-full items-center justify-between px-3 py-2 text-sm font-semibold text-slate-800"
+        aria-expanded={!collapsed}
+        aria-controls="map-filter-fields"
+        className="flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-sm font-semibold text-ink"
       >
         <span>
           Filters
@@ -62,19 +64,20 @@ export function FilterPanel({
             </span>
           )}
         </span>
-        <span className="text-xs text-slate-400">{collapsed ? 'Show' : 'Hide'}</span>
+        <span className="text-xs text-muted-ink">{collapsed ? 'Show' : 'Hide'}</span>
       </button>
 
       {!collapsed && (
-        <div className="space-y-3 border-t border-slate-100 p-3 text-sm">
+        <div id="map-filter-fields" className="space-y-3 border-t border-divider p-3 text-sm">
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-500">Municipality</label>
+            <label htmlFor="map-municipality" className="ui-label">Municipality</label>
             <select
+              id="map-municipality"
               value={filters.municipality}
               onChange={(e) => onChange({ ...filters, municipality: e.target.value, barangay: '' })}
-              className="w-full rounded border border-slate-300 px-2 py-1.5"
+              className="ui-control"
             >
-              <option value="">All municipalities</option>
+              <option value="">All six PPALMA municipalities</option>
               {PPALMA_MUNICIPALITIES.map((m) => (
                 <option key={m} value={m}>
                   {m}
@@ -84,14 +87,16 @@ export function FilterPanel({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-500">Barangay</label>
+            <label htmlFor="map-barangay" className="ui-label">Barangay</label>
             <select
+              id="map-barangay"
               value={filters.barangay}
               onChange={(e) => set('barangay', e.target.value)}
               disabled={barangays.length === 0}
-              className="w-full rounded border border-slate-300 px-2 py-1.5 disabled:bg-slate-100"
+              className="ui-control"
             >
               <option value="">All barangays</option>
+              {filters.barangay && !barangays.includes(filters.barangay) && <option>{filters.barangay}</option>}
               {barangays.map((b) => (
                 <option key={b} value={b}>
                   {b}
@@ -101,11 +106,12 @@ export function FilterPanel({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-slate-500">Crime type</label>
+            <label htmlFor="map-crime-type" className="ui-label">Crime type</label>
             <select
+              id="map-crime-type"
               value={filters.crime_type}
               onChange={(e) => set('crime_type', e.target.value)}
-              className="w-full rounded border border-slate-300 px-2 py-1.5"
+              className="ui-control"
             >
               <option value="">All crime types</option>
               {CRIME_TYPES.map((c) => (
@@ -118,13 +124,14 @@ export function FilterPanel({
 
           {mode === 'persistence' && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-500">
+              <label htmlFor="map-persistence-category" className="ui-label">
                 Persistence category
               </label>
               <select
+                id="map-persistence-category"
                 value={filters.persistence_category}
                 onChange={(e) => set('persistence_category', e.target.value)}
-                className="w-full rounded border border-slate-300 px-2 py-1.5"
+                className="ui-control"
               >
                 {PERSISTENCE_CATEGORIES.map((c) => (
                   <option key={c} value={c}>

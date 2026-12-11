@@ -1,262 +1,127 @@
-"""DBSCAN spatial clustering over incident points.
+﻿"""Read-only DBSCAN results for the PPALMA study area."""
 
-Uses scikit-learn's DBSCAN with the haversine metric so eps is expressed in real
-km rather than degrees. eps/min_samples are passed in (ultimately sourced from
-app.core.config defaults, overridable per-request) rather than hardcoded, since
-the values that make sense will only be known once the official PNP dataset and
-its true spatial density are available.
-
-Each cluster's *extent* is rendered as a real GeoJSON polygon (the convex hull
-of its member points via Shapely), not a decorative fixed-radius circle. When a
-cluster's points are collinear or coincident the hull degenerates to a
-Point/LineString; in that case it's buffered by a small, fixed real-world
-distance (~100m) purely so it remains visible as a polygon — this still
-represents the true extent (all points at ~one location), it is not an
-arbitrary decoration.
-
-DBSCAN's three-way point classification is preserved and reported, not
-collapsed into "clustered vs not":
-
-- **core**   — has at least `min_samples` neighbours within `eps`.
-- **border** — inside a cluster, but with fewer than `min_samples` neighbours;
-  it joined via a core point rather than by being dense itself.
-- **noise**  — satisfies neither condition and belongs to no cluster.
-
-This module intentionally makes no predictive claims — a cluster here means
-"a spatial concentration of historical, already-reported incidents," not a
-forecast of where future crime will occur.
-"""
-from collections import Counter
-from typing import Optional
+from collections import Counter, defaultdict
+from functools import lru_cache
+from hashlib import blake2b
 
 import numpy as np
-from shapely.geometry import MultiPoint, mapping as shapely_mapping
+from shapely.geometry import MultiPoint, mapping
 from sklearn.cluster import DBSCAN
 from sqlalchemy.orm import Session
 
-from app.models.cluster import Cluster, DBSCANRun
+from app.core.taxonomy import normalize_municipality
 from app.models.incident import Incident
+from app.services.study_area import filter_incidents, is_point_location
 
 EARTH_RADIUS_KM = 6371.0088
-DEGENERATE_HULL_BUFFER_DEG = 0.001  # ~100m at this latitude
+DEGENERATE_HULL_BUFFER_DEG = 0.001
 
 
-# Thresholds for the density-based-clustering caveats the literature calls for:
-# density-based results depend on eps/min_samples, so a run that is almost all
-# noise, or that collapses into one giant cluster, is reported as a parameter
-# warning rather than presented as a clean finding.
-EXCESSIVE_NOISE_RATIO = 0.60
-DOMINANT_CLUSTER_SHARE = 0.80
-
-
-def _parameter_warnings(
-    noise_ratio: Optional[float], largest_cluster_share: Optional[float], cluster_count: int
-) -> list[str]:
-    """Caveats about the current eps/min_samples, shown alongside the results."""
-    warnings: list[str] = []
-    if noise_ratio is not None and noise_ratio >= EXCESSIVE_NOISE_RATIO:
-        warnings.append(
-            f"{noise_ratio * 100:.0f}% of analyzed incidents were classified as noise. "
-            "Epsilon may be too small or min-samples too high for this data's density."
-        )
-    if cluster_count == 1 and largest_cluster_share is not None and largest_cluster_share >= DOMINANT_CLUSTER_SHARE:
-        warnings.append(
-            "Nearly all clustered incidents fell into a single cluster. "
-            "Epsilon may be too large to separate distinct concentrations."
-        )
-    if cluster_count == 0:
-        warnings.append(
-            "No clusters met the density condition under the current parameters."
-        )
-    return warnings
-
-
-def _hull_geometry(members: list[Incident]) -> dict:
-    points = MultiPoint([(m.longitude, m.latitude) for m in members])
-    hull = points.convex_hull
-    if hull.geom_type in ("Point", "LineString"):
-        hull = hull.buffer(DEGENERATE_HULL_BUFFER_DEG)
-    return shapely_mapping(hull)
+@lru_cache(maxsize=32)
+def dbscan_labels(
+    points: tuple[tuple[float, float], ...], eps_km: float, min_samples: int,
+) -> tuple[tuple[int, ...], frozenset[int]]:
+    """Reuse computation only when the ordered input coordinates and settings agree."""
+    if len(points) < min_samples:
+        return (-1,) * len(points), frozenset()
+    model = DBSCAN(
+        eps=eps_km / EARTH_RADIUS_KM, min_samples=min_samples, metric="haversine",
+    ).fit(np.radians(points))
+    return tuple(int(label) for label in model.labels_), frozenset(map(int, model.core_sample_indices_))
 
 
 def run_dbscan(
     db: Session,
-    year: Optional[int] = None,
-    crime_type: Optional[str] = None,
-    municipality: Optional[str] = None,
+    year: int | None = None,
+    crime_type: str | None = None,
+    municipality: str | None = None,
     eps_km: float = 1.0,
     min_samples: int = 4,
-    barangay: Optional[str] = None,
+    barangay: str | None = None,
+    *,
+    include_features: bool = True,
 ) -> dict:
-    query = db.query(Incident)
-    if municipality:
-        query = query.filter(Incident.municipality == municipality)
-    if barangay:
-        query = query.filter(Incident.barangay == barangay)
-    if crime_type:
-        query = query.filter(Incident.crime_type == crime_type)
-    if year:
-        from sqlalchemy import extract
-
-        query = query.filter(extract("year", Incident.incident_date) == year)
-
-    incidents = query.all()
-
-    run = DBSCANRun(
-        year=year,
-        crime_type=crime_type,
-        municipality=municipality,
-        eps_km=eps_km,
-        min_samples=min_samples,
+    query = filter_incidents(
+        db.query(Incident), Incident, municipality=municipality, barangay=barangay, crime_type=crime_type, year=year,
     )
-    db.add(run)
-    db.flush()
-
+    scoped_incidents = query.order_by(Incident.id).all()
+    incidents = [row for row in scoped_incidents if is_point_location(row)]
+    points = tuple((row.latitude, row.longitude) for row in incidents)
+    labels, core_indices = dbscan_labels(points, eps_km, min_samples)
+    members_by_cluster = defaultdict(list)
     features = []
-    pending: list[tuple] = []
-    total_core = 0
-    total_border = 0
-    total_noise = 0
-    largest_cluster = 0
+    noise_count = labels.count(-1)
+    analyzed = len(points)
+    excluded = len(scoped_incidents) - analyzed
+    clustered = analyzed - noise_count
+    core_count = len(core_indices)
 
-    if incidents:
-        coords_rad = np.radians([[i.latitude, i.longitude] for i in incidents])
-        eps_rad = eps_km / EARTH_RADIUS_KM
-        # .fit() rather than .fit_predict() so core_sample_indices_ is available:
-        # DBSCAN's three-way point classification (core / border / noise) is part
-        # of what the study reports, and border points are only distinguishable
-        # from core points via that attribute.
-        model = DBSCAN(eps=eps_rad, min_samples=min_samples, metric="haversine").fit(coords_rad)
-        labels = model.labels_
-        core_indices = set(int(i) for i in model.core_sample_indices_)
+    if include_features:
+        fingerprint = repr((year, crime_type, municipality, barangay, eps_km, min_samples,
+                            tuple((row.id, row.crime_type, row.barangay, row.municipality) for row in incidents), points))
+        run_id = int.from_bytes(blake2b(fingerprint.encode(), digest_size=6).digest(), "big")
 
-        cluster_ids = sorted(set(labels) - {-1})
-        for label in cluster_ids:
-            members = [inc for inc, lbl in zip(incidents, labels) if lbl == label]
-            member_core = sum(
-                1 for idx, lbl in enumerate(labels) if lbl == label and idx in core_indices
-            )
-            member_border = len(members) - member_core
-            centroid_lat = sum(m.latitude for m in members) / len(members)
-            centroid_lon = sum(m.longitude for m in members) / len(members)
-            dominant_crime_type = Counter(m.crime_type for m in members).most_common(1)[0][0]
-            barangays = sorted({m.barangay for m in members})
+    for index, (incident, label) in enumerate(zip(incidents, labels)):
+        if label >= 0:
+            members_by_cluster[label].append((incident, index in core_indices))
+        if include_features:
+            features.append({
+                "type": "Feature",
+                "geometry": {"type": "Point", "coordinates": [incident.longitude, incident.latitude]},
+                "properties": {
+                    "cluster_id": label + 1 if label >= 0 else None,
+                    "run_id": run_id,
+                    "year": year,
+                    "crime_type": crime_type,
+                    "point_count": 1,
+                    "status": "noise" if label < 0 else "core" if index in core_indices else "border",
+                    "feature_kind": "member",
+                },
+            })
 
-            cluster_row = Cluster(
-                run_id=run.id,
-                cluster_label=int(label),
-                year=year,
-                crime_type=crime_type,
-                municipality=municipality or members[0].municipality,
-                point_count=len(members),
-                centroid_lat=centroid_lat,
-                centroid_lon=centroid_lon,
-                hull_geojson=_hull_geometry(members),
-            )
-            db.add(cluster_row)
-            pending.append(
-                (
-                    cluster_row,
-                    len(members),
-                    member_core,
-                    member_border,
-                    dominant_crime_type,
-                    barangays,
-                    centroid_lat,
-                    centroid_lon,
-                )
-            )
+    if include_features:
+        for label, members in members_by_cluster.items():
+            coordinates = [(row.longitude, row.latitude) for row, _ in members]
+            hull = MultiPoint(coordinates).convex_hull
+            if hull.geom_type in ("Point", "LineString"):
+                hull = hull.buffer(DEGENERATE_HULL_BUFFER_DEG)
+            point_count = len(members)
+            member_core = sum(core for _, core in members)
+            localities = sorted({normalize_municipality(row.municipality)[0] for row, _ in members})
+            features.append({
+                "type": "Feature",
+                "geometry": mapping(hull),
+                "properties": {
+                    "cluster_id": label + 1,
+                    "run_id": run_id,
+                    "year": year,
+                    "crime_type": crime_type,
+                    "point_count": point_count,
+                    "status": "core",
+                    "feature_kind": "extent",
+                    "core_point_count": member_core,
+                    "border_point_count": point_count - member_core,
+                    "centroid": [sum(values) / point_count for values in zip(*coordinates)],
+                    "municipality": ", ".join(localities),
+                    "dominant_crime_type": Counter(row.crime_type for row, _ in members).most_common(1)[0][0],
+                    "barangays": sorted({row.barangay for row, _ in members}),
+                },
+            })
 
-        # One flush for every cluster row in this run, instead of one flush
-        # (one DB round trip) per cluster — with a remote DB the per-cluster
-        # version could add 15-30+ round trips to a single request.
-        db.flush()
-        cluster_rows_by_label = {row.cluster_label: row for row, *_ in pending}
-
-        for (
-            cluster_row,
-            point_count,
-            member_core,
-            member_border,
-            dominant_crime_type,
-            barangays,
-            centroid_lat,
-            centroid_lon,
-        ) in pending:
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": cluster_row.hull_geojson,
-                    "properties": {
-                        "cluster_id": cluster_row.id,
-                        "run_id": run.id,
-                        "year": year,
-                        "crime_type": crime_type,
-                        "point_count": point_count,
-                        # A cluster's extent polygon. Its member points are
-                        # broken down into DBSCAN core vs border below.
-                        "status": "core",
-                        "feature_kind": "extent",
-                        "core_point_count": member_core,
-                        "border_point_count": member_border,
-                        "centroid": [centroid_lon, centroid_lat],
-                        "municipality": cluster_row.municipality,
-                        "dominant_crime_type": dominant_crime_type,
-                        "barangays": barangays,
-                    },
-                }
-            )
-            total_core += member_core
-            total_border += member_border
-
-        # Emit every clustered member, linked to its extent. Geometry kind
-        # distinguishes core points from the legacy status='core' polygons.
-        for idx, (member, label) in enumerate(zip(incidents, labels)):
-            if label == -1:
-                continue
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [member.longitude, member.latitude]},
-                    "properties": {
-                        "cluster_id": cluster_rows_by_label[int(label)].id,
-                        "run_id": run.id,
-                        "year": year,
-                        "crime_type": crime_type,
-                        "point_count": 1,
-                        "status": "core" if idx in core_indices else "border",
-                        "feature_kind": "member",
-                    },
-                }
-            )
-
-        noise_members = [inc for inc, lbl in zip(incidents, labels) if lbl == -1]
-        total_noise = len(noise_members)
-        for member in noise_members:
-            features.append(
-                {
-                    "type": "Feature",
-                    "geometry": {"type": "Point", "coordinates": [member.longitude, member.latitude]},
-                    "properties": {
-                        "cluster_id": None,
-                        "run_id": run.id,
-                        "year": year,
-                        "crime_type": crime_type,
-                        "point_count": 1,
-                        "status": "noise",
-                        "feature_kind": "member",
-                    },
-                }
-            )
-
-        largest_cluster = max((p[1] for p in pending), default=0)
-
-    db.commit()
-
-    clustered = total_core + total_border
-    analyzed = clustered + total_noise
-    noise_ratio = round(total_noise / analyzed, 4) if analyzed else None
-    dominant_share = round(largest_cluster / clustered, 4) if clustered else None
+    cluster_count = len(members_by_cluster)
+    noise_ratio = round(noise_count / analyzed, 4) if analyzed else None
+    largest_count = max(map(len, members_by_cluster.values()), default=0)
+    dominant_share = round(largest_count / clustered, 4) if clustered else None
+    warnings = []
+    if excluded:
+        warnings.append(f"{excluded:,} records have approximate locations or coordinates outside their municipality. "
+                        "They remain in municipality totals.")
+    if noise_ratio is not None and noise_ratio >= 0.60:
+        warnings.append(f"{noise_ratio:.0%} of mapped points were classified as noise. Review distance and minimum samples.")
+    if cluster_count == 1 and dominant_share is not None and dominant_share >= 0.80:
+        warnings.append("One cluster contains nearly all clustered points. Review the distance setting.")
+    if analyzed and cluster_count == 0:
+        warnings.append("No clusters met the density condition under the current settings.")
 
     return {
         "type": "FeatureCollection",
@@ -264,15 +129,15 @@ def run_dbscan(
             "eps_km": eps_km,
             "min_samples": min_samples,
             "incidents_analyzed": analyzed,
-            "cluster_count": len(pending) if incidents else 0,
-            # DBSCAN's three-way point classification, reported explicitly.
-            "core_point_count": total_core,
-            "border_point_count": total_border,
+            "incidents_excluded": excluded,
+            "cluster_count": cluster_count,
+            "core_point_count": core_count,
+            "border_point_count": clustered - core_count,
             "clustered_point_count": clustered,
-            "noise_point_count": total_noise,
+            "noise_point_count": noise_count,
             "noise_ratio": noise_ratio,
             "largest_cluster_share": dominant_share,
-            "warnings": _parameter_warnings(noise_ratio, dominant_share, len(pending)),
+            "warnings": warnings,
         },
         "features": features,
     }

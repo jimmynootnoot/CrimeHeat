@@ -84,7 +84,7 @@ class EvaluationReportTests(unittest.TestCase):
         ), data_only=True)
         self.assertEqual(workbook.sheetnames, ['Summary', 'Classifications', 'Functional tests'])
         summary = workbook['Summary']
-        self.assertEqual(summary['A2'].value, 'PPALMA Hotspot Evaluation')
+        self.assertEqual(summary['A2'].value, 'Crimeheat Hotspot Evaluation')
         self.assertIn('DEMONSTRATION ONLY', summary['A3'].value)
         self.assertEqual(summary['B13'].value, .5)
         self.assertEqual(summary['B14'].value, .25)

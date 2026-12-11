@@ -1,4 +1,4 @@
-"""Temporal train/test split: real-data external validation without a
+﻿"""Temporal train/test split: real-data external validation without a
 separately supplied reference dataset. Uses the same SQLite-fixture pattern
 as test_map_clustering.py so DBSCAN runs against real SQL filtering."""
 from datetime import date
@@ -24,6 +24,9 @@ class FixtureIncident(FixtureBase):
     latitude: Mapped[float] = mapped_column(Float)
     longitude: Mapped[float] = mapped_column(Float)
     source: Mapped[str] = mapped_column(String)
+    coordinate_precision: Mapped[str] = mapped_column(String, default="exact")
+    coordinate_source: Mapped[str] = mapped_column(String, default="reported")
+    date_precision: Mapped[str] = mapped_column(String, default="exact")
 
 
 class TemporalSplitEvaluationTests(unittest.TestCase):
@@ -38,11 +41,13 @@ class TemporalSplitEvaluationTests(unittest.TestCase):
         self.db = Mock()
         self.db.query.side_effect = self.session.query
 
-    def add(self, lon_base, lon_offsets, day, municipality="Pikit", crime_type="Theft", source="official"):
+    def add(self, lon_base, lon_offsets, day, municipality="Pikit", crime_type="Theft", source="official",
+            coordinate_precision="exact", date_precision="exact"):
         for offset in lon_offsets:
             self.session.add(FixtureIncident(
                 municipality=municipality, crime_type=crime_type, incident_date=day,
-                latitude=7.0, longitude=lon_base + offset, source=source,
+                latitude=7.09, longitude=lon_base + offset, source=source,
+                coordinate_precision=coordinate_precision, date_precision=date_precision,
             ))
         self.session.commit()
 
@@ -53,17 +58,16 @@ class TemporalSplitEvaluationTests(unittest.TestCase):
 
     def test_recurring_hotspot_is_a_true_positive_and_cooled_one_is_a_false_positive(self):
         # Cell A: clustered pre-cutoff, and incidents recur post-cutoff -> TP.
-        self.add(124.00, [0, .0005, .001, .0015], date(2024, 1, 5))
-        self.add(124.00, [.0002], date(2024, 7, 1))
+        self.add(124.631, [0, .0005, .001, .0015], date(2024, 1, 5))
+        self.add(124.631, [.0002], date(2024, 7, 1))
         # Cell B: clustered pre-cutoff, but nothing happens there again -> FP.
-        self.add(124.10, [0, .0005, .001, .0015], date(2024, 1, 5))
+        self.add(124.649, [0, .0005, .001, .0015], date(2024, 1, 5))
         # Cell C: quiet pre-cutoff (noise, not clustered), but an incident
-        # appears post-cutoff -> a real hotspot the algorithm could not have
-        # flagged in advance -> FN.
-        self.add(124.20, [0], date(2024, 1, 5))
-        self.add(124.20, [.0002], date(2024, 7, 1))
+        # appears post-cutoff -> FN.
+        self.add(124.667, [0], date(2024, 1, 5))
+        self.add(124.667, [.0002], date(2024, 7, 1))
         # Cell D: one quiet pre-cutoff incident, nothing afterward -> TN.
-        self.add(124.30, [0], date(2024, 1, 5))
+        self.add(124.685, [0], date(2024, 1, 5))
 
         result = self.run_eval(eps_km=1.0, min_samples=4, cell_km=1.0)
 
@@ -91,9 +95,9 @@ class TemporalSplitEvaluationTests(unittest.TestCase):
         self.assertEqual(sum(v == "1" for v in reference_rows.values()), 2)
 
     def test_sources_are_scored_independently(self):
-        self.add(124.00, [0, .001, .002, .003], date(2024, 1, 5), source="official")
-        self.add(124.00, [.0002], date(2024, 7, 1), source="official")
-        self.add(124.50, [0, .001, .002, .003], date(2024, 1, 5), source="geocoded")
+        self.add(124.631, [0, .001, .002, .003], date(2024, 1, 5), source="official")
+        self.add(124.631, [.0002], date(2024, 7, 1), source="official")
+        self.add(124.649, [0, .001, .002, .003], date(2024, 1, 5), source="geocoded")
 
         official_result = self.run_eval()
         self.assertEqual(official_result["dataset_source"], "official")
@@ -107,20 +111,31 @@ class TemporalSplitEvaluationTests(unittest.TestCase):
             tse.run_temporal_split_evaluation(self.db, date(2024, 6, 1), "geocoded")
 
     def test_rejects_cutoff_with_no_training_or_no_test_incidents(self):
-        self.add(124.00, [0, .001], date(2024, 1, 5))
+        self.add(124.631, [0, .001], date(2024, 1, 5))
         with self.assertRaises(ValueError):
             self.run_eval()  # everything is pre-cutoff; no test window
-        self.add(124.00, [.002], date(2024, 7, 1))
+        self.add(124.631, [.002], date(2024, 7, 1))
         with self.assertRaises(ValueError):
             tse.run_temporal_split_evaluation(self.db, date(2023, 1, 1), "official")  # nothing pre-cutoff
 
     def test_municipality_and_crime_type_filters_scope_both_windows(self):
-        self.add(124.00, [0, .001, .002, .003], date(2024, 1, 5), municipality="Pikit", crime_type="Theft")
-        self.add(124.00, [.0002], date(2024, 7, 1), municipality="Pikit", crime_type="Theft")
-        self.add(124.00, [.0003], date(2024, 7, 1), municipality="Pikit", crime_type="Robbery")
+        self.add(124.631, [0, .001, .002, .003], date(2024, 1, 5), municipality="Pikit", crime_type="Theft")
+        self.add(124.631, [.0002], date(2024, 7, 1), municipality="Pikit", crime_type="Theft")
+        self.add(124.631, [.0003], date(2024, 7, 1), municipality="Pikit", crime_type="Robbery")
         self.add(124.90, [0, .001], date(2024, 1, 5), municipality="Midsayap", crime_type="Theft")
 
         result = self.run_eval(municipality="Pikit", crime_type="Theft")
+        self.assertEqual(result["train_period"]["incident_count"], 4)
+        self.assertEqual(result["test_period"]["incident_count"], 1)
+
+    def test_intra_year_cutoff_excludes_ambiguous_dates_and_coarse_locations(self):
+        self.add(124.631, [0, .001, .002, .003], date(2024, 1, 5))
+        self.add(124.631, [.0002], date(2024, 7, 1))
+        self.add(124.631, [.0003], date(2024, 1, 1), date_precision="year_only")
+        self.add(124.631, [.0004], date(2024, 7, 2), coordinate_precision="barangay_level")
+        result = self.run_eval()
+        self.assertEqual(result["excluded_date_count"], 1)
+        self.assertEqual(result["excluded_location_count"], 1)
         self.assertEqual(result["train_period"]["incident_count"], 4)
         self.assertEqual(result["test_period"]["incident_count"], 1)
 

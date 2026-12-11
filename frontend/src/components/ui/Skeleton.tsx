@@ -1,10 +1,10 @@
 export function Skeleton({ className = '' }: { className?: string }) {
-  return <div className={`animate-pulse rounded bg-slate-200 ${className}`} />;
+  return <div aria-hidden="true" className={`rounded bg-slate-200 motion-safe:animate-pulse ${className}`} />;
 }
 
 export function SkeletonCard() {
   return (
-    <div className="rounded-lg border border-slate-200 bg-white p-4">
+    <div className="ui-panel p-4">
       <Skeleton className="h-8 w-16 mb-2" />
       <Skeleton className="h-3 w-24" />
     </div>

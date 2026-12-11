@@ -185,7 +185,7 @@ def _setting_definitions() -> list[dict]:
         ),
         dict(
             key="report_header",
-            value="PPALMA Persistent Crime Pattern Analysis Tool",
+            value="Crimeheat",
             value_type="string",
             category="report",
             label="Report header",

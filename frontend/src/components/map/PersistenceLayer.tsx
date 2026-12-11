@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { GeoJSON, useMap } from 'react-leaflet';
 import type { FeatureCollection } from 'geojson';
 import { geoJSON, Marker as LeafletMarker, type LatLngBounds } from 'leaflet';
 import { fetchPersistence } from '../../api/endpoints';
-import type { MapFilterState, PersistenceFeatureProperties } from '../../types';
+import type { AnalysisMetadata, MapFilterState, PersistenceFeatureProperties } from '../../types';
 import { PERSISTENCE_STYLES } from './persistenceStyles';
 import { locationIcon, magnitudeSize } from './locationIcon';
 import { PERSISTENCE_CATEGORY_LABELS } from '../../types';
@@ -14,70 +14,63 @@ export function PersistenceLayer({
   onMetadata,
   onLoadingChange,
   onBoundsChange,
+  onError,
 }: {
   filters: MapFilterState;
   onSelectRecord: (props: PersistenceFeatureProperties) => void;
-  onMetadata?: (meta: { persistence_score_threshold?: number; match_distance_km?: number }) => void;
+  onMetadata?: (meta: AnalysisMetadata) => void;
   onLoadingChange?: (loading: boolean) => void;
   onBoundsChange: (bounds: LatLngBounds | null) => void;
+  onError?: (error: string | null) => void;
 }) {
   const map = useMap();
   const [data, setData] = useState<FeatureCollection | null>(null);
-  // Bumped only when a fetch actually resolves with new data — NOT on every
-  // filter change. react-leaflet's <GeoJSON> can't react to a changed `data`
-  // prop in place (Leaflet bakes the data in at layer creation), so it must
-  // be remounted via `key` to show new data. Keying on `filters` directly
-  // remounted it the instant filters changed, which is synchronous and
-  // happens *before* the async fetch resolves — so the freshly-remounted
-  // layer got baked in with whatever `data` was still sitting in state (the
-  // previous filter's result, or null on first load), and then never
-  // updated again since the key didn't change a second time. Net effect:
-  // the map always showed the *previous* filter's results, one step behind,
-  // or nothing at all on a first load with a narrow filter.
-  const [version, setVersion] = useState(0);
+  const { municipality, barangay, crime_type, persistence_category } = filters;
+  const visible = useMemo<FeatureCollection | null>(() => {
+    if (!data || persistence_category === 'all') return data;
+    return {
+      ...data,
+      features: data.features.filter((feature) => feature.properties?.category === persistence_category),
+    };
+  }, [data, persistence_category]);
 
   useEffect(() => {
-    const bounds = data ? geoJSON(data).getBounds() : null;
+    const bounds = visible ? geoJSON(visible).getBounds() : null;
     onBoundsChange(bounds?.isValid() ? bounds : null);
-  }, [data, onBoundsChange]);
+  }, [visible, onBoundsChange]);
 
   useEffect(() => {
     const controller = new AbortController();
     onLoadingChange?.(true);
+    onError?.(null);
     fetchPersistence(
       {
-        municipality: filters.municipality || undefined,
-        barangay: filters.barangay || undefined,
-        crime_type: filters.crime_type || undefined,
-        category:
-          filters.persistence_category && filters.persistence_category !== 'all'
-            ? filters.persistence_category
-            : undefined,
+        municipality: municipality || undefined,
+        barangay: barangay || undefined,
+        crime_type: crime_type || undefined,
       },
       controller.signal
     )
       .then((res) => {
+        if (controller.signal.aborted) return;
         setData(res);
-        setVersion((v) => v + 1);
         if (res.metadata) onMetadata?.(res.metadata);
-        onLoadingChange?.(false);
       })
-      .catch((err) => {
-        if (err.name !== 'CanceledError' && err.name !== 'AbortError') {
-          console.error('Failed to load persistence data:', err);
-          onLoadingChange?.(false);
-        }
+      .catch(() => {
+        if (!controller.signal.aborted) onError?.('Could not load recurring hotspots for this selection.');
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) onLoadingChange?.(false);
       });
     return () => controller.abort();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filters.municipality, filters.barangay, filters.crime_type, filters.persistence_category]);
+  }, [municipality, barangay, crime_type, onLoadingChange, onMetadata, onError]);
 
-  if (!data) return null;
+  if (!visible) return null;
 
   return (
     <GeoJSON
-      key={version}
-      data={data}
+      key={persistence_category}
+      data={visible}
       // The shaded hull is the hotspot's real extent; the badge only labels it.
       style={(feature) => {
         const p = feature?.properties as PersistenceFeatureProperties;

@@ -1,9 +1,12 @@
-import { useState, useRef, type ChangeEvent, type DragEvent } from 'react';
+import { useEffect, useState, useRef, type ChangeEvent, type DragEvent } from 'react';
 import axios from 'axios';
+import { Link } from 'react-router-dom';
 import { ColumnMappingForm } from '../components/upload/ColumnMappingForm';
+import { PageHeader } from '../components/ui/PageHeader';
 import {
   commitUpload,
   downloadErrorsCsv,
+  fetchUploadLimit,
   uploadPreview,
   validateUpload,
   type UploadPreview,
@@ -18,41 +21,23 @@ function serverMessage(err: unknown, fallback: string): string {
   return typeof detail === 'string' && detail ? detail : fallback;
 }
 
-const STEP_ORDER: Step[] = ['select', 'map', 'validated', 'done'];
-const STEP_LABELS: { step: Step; label: string }[] = [
-  { step: 'select', label: 'Select File' },
-  { step: 'map', label: 'Map Columns' },
-  { step: 'validated', label: 'Validate' },
-  { step: 'validated', label: 'Review' },
-  { step: 'done', label: 'Import' },
-];
+const STEP_LABELS = ['Select file', 'Map columns', 'Review', 'Publish'];
+const STEP_INDEX: Record<Step, number> = { select: 0, map: 1, validated: 2, done: 4 };
 
-function StepIndicator({ step }: { step: Step }) {
-  const currentIndex = STEP_ORDER.indexOf(step);
+function StepIndicator({ step, publishing }: { step: Step; publishing: boolean }) {
+  const currentIndex = publishing ? 3 : STEP_INDEX[step];
   return (
-    <ol className="flex flex-wrap items-center gap-2 text-sm">
-      {STEP_LABELS.map((s, i) => {
-        const stepIndex = STEP_ORDER.indexOf(s.step);
-        const isReviewLabel = s.label === 'Review';
-        const done = stepIndex < currentIndex || (isReviewLabel && step === 'done');
-        const active = !done && (stepIndex === currentIndex || (isReviewLabel && step === 'validated'));
+    <ol aria-label="Import progress" className="ui-panel grid grid-cols-2 gap-2 p-2 text-sm sm:grid-cols-4">
+      {STEP_LABELS.map((label, i) => {
+        const done = i < currentIndex;
+        const active = i === currentIndex;
         return (
-          <li key={s.label} className="flex items-center gap-2">
-            {i > 0 && <span className="text-slate-300">&rarr;</span>}
-            <span
-              className={`flex items-center gap-1.5 rounded-full px-3 py-1 font-medium ${
-                active
-                  ? 'bg-slate-900 text-white'
-                  : done
-                  ? 'bg-emerald-100 text-emerald-800'
-                  : 'bg-slate-100 text-slate-500'
-              }`}
-            >
-              <span className="flex h-4 w-4 items-center justify-center rounded-full bg-white/20 text-[10px]">
-                {i + 1}
-              </span>
-              {s.label}
+          <li key={label} aria-current={active ? 'step' : undefined}
+            className={`flex items-center gap-2 rounded-lg px-2.5 py-2 font-semibold ${active ? 'bg-accent-soft text-accent-strong' : 'text-muted-ink'}`}>
+            <span aria-hidden="true" className={`grid size-6 shrink-0 place-items-center rounded-full border border-divider text-xs ${active || done ? 'border-accent bg-accent text-white' : 'bg-paper'}`}>
+              {done ? '✓' : i + 1}
             </span>
+            {label}{done && <span className="sr-only"> completed</span>}
           </li>
         );
       })}
@@ -68,16 +53,32 @@ export function UploadPage() {
   const [validation, setValidation] = useState<ValidationResult | null>(null);
   const [importedCount, setImportedCount] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [uploadLimit, setUploadLimit] = useState<number | null>(null);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchUploadLimit(controller.signal)
+      .then((limit) => { if (!controller.signal.aborted) setUploadLimit(limit); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, []);
+
   async function loadFile(file: File) {
+    if (busy) return;
+    if (uploadLimit !== null && file.size > uploadLimit * 1024 * 1024) {
+      setError(`This deployment accepts files up to ${uploadLimit} MB.`);
+      return;
+    }
     setBusy(true);
+    setUploadProgress(0);
     setError(null);
     try {
       setFileName(file.name);
-      const result = await uploadPreview(file);
+      const result = await uploadPreview(file, setUploadProgress);
       setPreview(result);
       setMapping(result.suggested_mapping);
       setStep('map');
@@ -141,19 +142,12 @@ export function UploadPage() {
   }
 
   return (
-    <div className="mx-auto h-full max-w-3xl space-y-6 overflow-y-auto bg-slate-50 p-6">
-      <div>
-        <h1 className="text-xl font-bold text-slate-900">Import Crime Records</h1>
-        <p className="text-sm text-slate-500">
-          Upload the PNP export as you received it — the importer standardizes barangay and
-          crime-type spellings, fills gaps, and lists every correction before anything is saved.
-        </p>
-      </div>
-
-      <StepIndicator step={step} />
+    <div className="ui-page ui-page-narrow">
+      <PageHeader title="Import crime records" description="Upload an official PNP export, check the column mapping, and review corrections before publishing." />
+      <StepIndicator step={step} publishing={step === 'validated' && busy} />
 
       {error && (
-        <p className="rounded border border-red-200 bg-red-50 p-2 text-sm text-red-600">{error}</p>
+        <p role="alert" className="ui-alert ui-alert-error">{error}</p>
       )}
 
       {step === 'select' && (
@@ -164,11 +158,10 @@ export function UploadPage() {
           }}
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed p-12 text-center transition-colors ${
+          className={`flex flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed px-4 py-10 text-center transition-colors sm:py-14 ${
             dragActive
-              ? 'border-slate-500 bg-slate-100'
-              : 'border-slate-300 bg-white hover:border-slate-400'
+              ? 'border-accent bg-accent-soft'
+              : 'border-slate-300 bg-paper'
           }`}
         >
           <input
@@ -179,10 +172,14 @@ export function UploadPage() {
             disabled={busy}
             className="hidden"
           />
-          <p className="text-sm font-medium text-slate-700">
-            {busy ? 'Reading file…' : 'Drag & drop a CSV or Excel file here, or click to browse'}
+          <h2 className="font-semibold text-ink">Select an incident file</h2>
+          <p className="text-sm text-muted-ink">Drop a CSV or Excel file here or browse for a file.</p>
+          <button type="button" className="ui-button ui-button-primary" disabled={busy}
+            onClick={() => fileInputRef.current?.click()}>Browse files</button>
+          <p className="text-xs text-muted-ink">CSV, XLSX, XLS{uploadLimit !== null ? ` · up to ${uploadLimit} MB` : ''}</p>
+          <p role="status" className={busy ? 'text-sm font-medium text-accent-strong' : 'sr-only'}>
+            {busy ? uploadProgress >= 1 ? 'Reading workbook…' : `Uploading file · ${Math.round(uploadProgress * 100)}%` : ''}
           </p>
-          <p className="mt-2 text-xs text-slate-400">Accepted formats: .csv, .xlsx, .xls</p>
         </div>
       )}
 
@@ -208,13 +205,14 @@ export function UploadPage() {
             <button
               onClick={handleValidate}
               disabled={busy}
-              className="rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              className="ui-button ui-button-primary"
             >
-              {busy ? 'Validating…' : 'Validate mapping'}
+              {busy ? 'Validating…' : 'Review records'}
             </button>
             <button
               onClick={reset}
-              className="rounded border border-slate-300 px-4 py-2 text-sm font-semibold"
+              disabled={busy}
+              className="ui-button"
             >
               Back
             </button>
@@ -224,26 +222,23 @@ export function UploadPage() {
 
       {step === 'validated' && validation && (
         <div className="space-y-4">
-          <div className="rounded-lg border border-slate-200 bg-white p-4 shadow">
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="font-semibold text-slate-800">Validation report</h2>
+          <div className="ui-panel p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold text-ink">Validation report</h2>
               {validation.errors.length > 0 && (
                 <button
                   onClick={() => downloadErrorsCsv(validation.errors)}
-                  className="rounded border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100"
+                  className="ui-button"
                 >
                   Download error report (CSV)
                 </button>
               )}
             </div>
-            <p className="text-sm text-slate-600">
-              <span className="font-semibold text-emerald-700">
-                {validation.valid_count.toLocaleString()} rows will import
-              </span>
-              {' — '}
-              {validation.warning_count.toLocaleString()} with advisories,{' '}
-              {validation.error_count.toLocaleString()} rejected.
-            </p>
+            <dl className="grid grid-cols-3 gap-2 rounded-lg bg-workspace p-3 text-xs text-muted-ink sm:text-sm">
+              <div><dt>Ready to publish</dt><dd className="text-xl font-bold text-accent-strong">{validation.valid_count.toLocaleString()}</dd></div>
+              <div><dt>Advisories</dt><dd className="text-xl font-bold text-ink">{validation.warning_count.toLocaleString()}</dd></div>
+              <div><dt>Rejected</dt><dd className="text-xl font-bold text-ink">{validation.error_count.toLocaleString()}</dd></div>
+            </dl>
             {Object.keys(validation.rejected_by_field ?? {}).length > 0 && (
               <p className="mt-1 text-xs text-slate-500">
                 Rejected by reason:{' '}
@@ -291,9 +286,9 @@ export function UploadPage() {
           </div>
 
           {validation.standardizations.length > 0 && (
-            <div className="rounded-lg border border-slate-200 bg-white p-4 shadow">
+            <div className="ui-panel p-4">
               <h2 className="font-semibold text-slate-800">
-                Organized for you ({validation.standardizations.length} corrections)
+                Standardized values ({validation.standardizations.length} corrections)
               </h2>
               <p className="mt-1 text-sm text-slate-600">
                 The importer standardized these values so the file did not have to be cleaned by
@@ -329,17 +324,18 @@ export function UploadPage() {
             </div>
           )}
 
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-2">
             <button
               onClick={handleCommit}
               disabled={busy || validation.valid_count === 0}
-              className="rounded bg-emerald-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              className="ui-button ui-button-primary"
             >
-              {busy ? 'Importing…' : `Import ${validation.valid_count} valid rows`}
+              {busy ? 'Publishing…' : `Publish ${validation.valid_count.toLocaleString()} valid ${validation.valid_count === 1 ? 'row' : 'rows'}`}
             </button>
             <button
               onClick={() => setStep('map')}
-              className="rounded border border-slate-300 px-4 py-2 text-sm font-semibold"
+              disabled={busy}
+              className="ui-button"
             >
               Back to mapping
             </button>
@@ -348,16 +344,14 @@ export function UploadPage() {
       )}
 
       {step === 'done' && (
-        <div className="space-y-3 rounded-lg border border-slate-200 bg-white p-6 text-center shadow">
-          <p className="font-semibold text-emerald-700">
-            Imported {importedCount} records successfully.
+        <div className="ui-panel space-y-3 p-6">
+          <p role="status" className="font-semibold text-accent-strong">
+            Published {importedCount.toLocaleString()} incident {importedCount === 1 ? 'record' : 'records'}.
           </p>
-          <button
-            onClick={reset}
-            className="rounded bg-slate-900 px-4 py-2 text-sm font-semibold text-white"
-          >
-            Import another file
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <Link className="ui-button ui-button-primary" to="/records">View records</Link>
+            <button type="button" onClick={reset} className="ui-button">Import another file</button>
+          </div>
         </div>
       )}
     </div>

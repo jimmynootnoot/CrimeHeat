@@ -1,9 +1,13 @@
+import { useEffect, useId, useRef } from 'react';
+
 interface ConfirmDialogProps {
   open: boolean;
   title: string;
   description: string;
   confirmLabel?: string;
   destructive?: boolean;
+  busy?: boolean;
+  error?: string;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -14,46 +18,51 @@ export function ConfirmDialog({
   description,
   confirmLabel = 'Confirm',
   destructive = true,
+  busy = false,
+  error,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  if (!open) return null;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
+  const descriptionId = useId();
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (open && !element?.open) element?.showModal();
+    if (!open && element?.open) element.close();
+  }, [open]);
 
   return (
-    <div
-      className="fixed inset-0 z-[2000] flex items-center justify-center bg-slate-900/40 px-4"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="confirm-dialog-title"
-      onClick={onCancel}
-    >
-      <div
-        className="w-full max-w-sm rounded-lg bg-white p-5 shadow-xl"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <h2 id="confirm-dialog-title" className="text-base font-semibold text-slate-900">
+    <dialog ref={dialog} className="ui-panel m-auto w-[calc(100%-2rem)] max-w-sm p-0 backdrop:bg-ink/45"
+      aria-labelledby={titleId} aria-describedby={descriptionId}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onCancel(); }}
+      onClick={(event) => { if (!busy && event.target === event.currentTarget) onCancel(); }}>
+      <div className="p-5">
+        <h2 id={titleId} className="text-base font-semibold text-ink">
           {title}
         </h2>
-        <p className="mt-1.5 text-sm text-slate-600">{description}</p>
+        <p id={descriptionId} className="mt-1.5 text-sm text-muted-ink">{description}</p>
+        {error && <p role="alert" className="ui-alert ui-alert-error mt-3">{error}</p>}
         <div className="mt-4 flex justify-end gap-2">
           <button
             onClick={onCancel}
-            className="rounded px-3 py-1.5 text-sm font-medium text-slate-600 hover:bg-slate-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-400"
+            type="button"
+            disabled={busy}
+            className="ui-button"
           >
             Cancel
           </button>
           <button
             onClick={onConfirm}
-            className={`rounded px-3 py-1.5 text-sm font-semibold text-white focus:outline-none focus-visible:ring-2 ${
-              destructive
-                ? 'bg-red-600 hover:bg-red-700 focus-visible:ring-red-400'
-                : 'bg-slate-900 hover:bg-slate-800 focus-visible:ring-slate-400'
-            }`}
+            type="button"
+            disabled={busy}
+            className={`ui-button ${destructive ? 'ui-button-danger' : 'ui-button-primary'}`}
           >
-            {confirmLabel}
+            {busy ? 'Working…' : confirmLabel}
           </button>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
